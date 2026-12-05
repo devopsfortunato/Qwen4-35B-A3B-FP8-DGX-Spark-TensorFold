@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/benchmarks.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8" width="760">
+  <img src="docs/benchmarks-latest.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8" width="760">
 </p>
 
 Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, commit `3d0b1b50`) plus `patches/0001`–`0011` in NVIDIA's PyTorch container, with structured output and tool calling (`libtfgrammar.so`).
@@ -55,8 +55,8 @@ Measured on a single DGX Spark (`121.6 GiB` unified memory, `CONTEXT=1048576`, `
   - `900k` (`898,972` prompt tokens): prefill `409.91 s`, total `411.0 s`, `found yes` (`'warm-library-4557'`).
 - **Quality & Agentic Evaluation Benchmarks (live `1M` server):**
   - `tool-eval-bench` v3 Hard Mode (`104` scenarios, `seed=42`, `parallel=4`): **`90`** (`8m15s`, `2.52x` faster wall clock than pre-optimization `20m49s`).
-  - `chronos-bench` (`--mode fast --max-context 65536 --concurrency 4`): **`80/100`** (`35/44 pts`, Weighted `75/100`, `★★★★ Good`, `100%` completion, `Tool Batching 1.48/turn`).
-  - `sixcat-eval` (`120` items, `--policy strict --thinking on --concurrency 4 --ctx 262144`): **`85.0%`** overall (`math 100%`, `truth 90%`, `tools 90%`, `knowledge 85%`, `instruct 75%`, `code 70%`).
+  - `sixcat-eval` `v0.9.0` (`challenge-v2`, `120` items, `--policy strict --thinking on --concurrency 4 --ctx 262144`): **`71.7%`** overall (`knowledge 85%`, `math 85%`, `tools 85%`, `truth 65%`, `instruct 60%`, `code 50%`; prior `v0.5.1` `challenge-v1`: **`85.0%`**).
+  - `chronos-bench` `v2.1` (unreleased 5-pillar local suite, `--mode fast --concurrency 4 --weight-by-difficulty`, `50` primary tests up to `256K`): **`63/100`** (`100%` completion, `9/16` areas at `100%` — Multi-File Python Bug-Hunt up to `128K`, Long-Doc Contract & Amendment Audit up to `256K`, Live DB & Code/SOP Rule Retention up to `128K`, Coupled Multi-Step Planning `D=4,8`, Tool Restraint, Dual-Control Rollback, Sharded Multi-Turn Sycophancy Pushback, and `0.000` pure context-length decay; `Tool Batching 1.52/turn`, `32.8%` parallel; prior `v1.5` `65K`: **`80/100`**).
   - `llm_context_benchmarks` (`0.5–256K` cold prefill, `--runs 2 --max-tokens 128 --batch-sizes 1,2,4`, exact `8/8` defaults, `66.38 GiB` min `MemAvailable`, `0 MiB` swap):
     - Prose: peak `4,283.0 pp` (`8k–16k`), `3,905.7 pp / 43.3 tg` (`128k`), **`3,489.2 pp / 43.3 tg` (`256k`, `77.6 s`)**; batch `2048p/128g`: `B=1/2/4` **`40.4 / 58.9 / 87.0 tg`** (`605.7 / 884.4 / 1,304.2 pp`).
     - Code: peak `4,116.9 pp` (`8k`), `3,772.5 pp / 43.8 tg` (`128k`), **`3,424.2 pp / 52.9 tg` (`256k`, `74.9 s`)**; batch `2048p/128g`: `B=1/2/4` **`40.6 / 59.3 / 85.2 tg`** (`608.6 / 888.6 / 1,277.7 pp`).
