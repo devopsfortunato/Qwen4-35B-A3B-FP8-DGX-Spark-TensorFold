@@ -1,0 +1,216 @@
+From e958140eb4c3ce1747ea45c9901ebd7ddd6250f8 Mon Sep 17 00:00:00 2001
+From: Alfonso fortunato <alfofed@gmail.com>
+Date: Fri, 4 Dec 2026 20:05:52 +0100
+Subject: [PATCH 07/11] qwen4-fp8: enable shared multi-stream batching,
+ xgrammar tokenizer fallback, and DFlash2 safety fixes
+
+---
+ zig/kernels/cuda/flashnext_batch.cu           | 10 +++++-----
+ zig/kernels/cuda/flashnext_dflash.cu          |  1 +
+ zig/kernels/cuda/flashnext_gdn_fused.cuh      |  8 ++++----
+ zig/src/families/flashnext/cuda_config.zig    |  2 +-
+ zig/src/families/flashnext/cuda_dflash.zig    |  2 +-
+ zig/src/families/flashnext/cuda_kv.zig        |  6 +++---
+ zig/src/families/flashnext/cuda_lanes.zig     |  2 +-
+ zig/src/families/flashnext/cuda_mtp_draft.zig |  6 +++---
+ zig/src/server/server.zig                     |  8 +++++++-
+ 9 files changed, 26 insertions(+), 19 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index db7bde75c..b8cd1cb0c 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -59,7 +59,7 @@ using tf_common::softplusf_;
+ template <int NK, int NV>
+ static __device__ __forceinline__ float conv_act(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+                                                  const __nv_bfloat16* __restrict__ cw, int r, int c) {
+-    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
++    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     float acc = 0.0f;
+ #pragma unroll
+     for (int tap = 0; tap < TAPS; ++tap) {
+@@ -86,13 +86,13 @@ static __device__ __forceinline__ void gdn_front(
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, const unsigned* __restrict__ ctl, int log_rows) {
+     using namespace fn_gdn;
+-    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
++    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const int r = blockIdx.x, u = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+     const int kr = LOG ? (int)(((*ctl & 0xffffu) + (*ctl >> 16) + (unsigned)r) % (unsigned)log_rows) : r;
+     if (u < NK) {
+         __shared__ float x[2][DK];
+         const int hk = u;
+-        x[t / DK][t % DK] = conv_act<16, 32>(P, cs, cw, r, t < DK ? hk * DK + t : NK * DK + hk * DK + (t - DK));
++        x[t / DK][t % DK] = conv_act<NK, NV>(P, cs, cw, r, t < DK ? hk * DK + t : NK * DK + hk * DK + (t - DK));
+         __syncthreads();
+         if (warp < 2) {
+             float v4[4], ss = 0.0f;
+@@ -110,7 +110,7 @@ static __device__ __forceinline__ void gdn_front(
+         }
+     } else {
+         const int hv = u - NK;
+-        if (t < DV) v[(size_t)kr * NV * DV + hv * DV + t] = conv_act<16, 32>(P, cs, cw, r, 2 * NK * DK + hv * DV + t);
++        if (t < DV) v[(size_t)kr * NV * DV + hv * DV + t] = conv_act<NK, NV>(P, cs, cw, r, 2 * NK * DK + hv * DV + t);
+         else if (t == DV) {
+             const float b = __bfloat162float(P[(size_t)r * PW + C + NV * DV + hv]);
+             const float a = __bfloat162float(P[(size_t)r * PW + C + NV * DV + NV + hv]);
+@@ -340,7 +340,7 @@ static __device__ __forceinline__ void gdn_norm(
+         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+     using namespace fn_gdn;
+-    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
++    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const int r = blockIdx.x, hv = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+     __shared__ float ys[DV];
+     __shared__ float rinv;
+diff --git a/zig/kernels/cuda/flashnext_dflash.cu b/zig/kernels/cuda/flashnext_dflash.cu
+index e1a0418f5..d920b0b43 100644
+--- a/zig/kernels/cuda/flashnext_dflash.cu
++++ b/zig/kernels/cuda/flashnext_dflash.cu
+@@ -169,6 +169,7 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     if (lo < froms[s]) lo = froms[s];
+     if (lo < 0) lo = 0;
+     const long long n_ctx = start > lo ? start - lo : 0;
++    // Block-diffusion drafter: every block token attends causally to context (< start) and bidirectionally across the BLOCK tokens (cf. inkling2/dflash2.cu).
+     const long long T = n_ctx + BLOCK, L = (T + CH - 1) / CH;
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+     float qv[GQA][4], m[GQA], l[GQA], acc[GQA][4];
+diff --git a/zig/kernels/cuda/flashnext_gdn_fused.cuh b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+index b0f9f3860..e4f56ee91 100644
+--- a/zig/kernels/cuda/flashnext_gdn_fused.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+@@ -21,7 +21,7 @@ struct Rows {
+ template <int NK, int NV>
+ __device__ __forceinline__ void load_rows(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, int r0,
+                                           int n, const int (&ch)[3], int hv, int p, Rows& in) {
+-    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
++    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+ #pragma unroll
+     for (int c3 = 0; c3 < 3; ++c3)
+ #pragma unroll
+@@ -81,7 +81,7 @@ template <int NK, int NV>
+ __device__ __forceinline__ void norm_rows(const float (*ys)[DV], const __nv_bfloat16* __restrict__ P,
+                                           const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
+                                           float* __restrict__ xs, int r0, int n, int hv, float* rinv) {
+-    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
++    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     cbar();  // every readout of the batch is in ys
+     for (int j = warp; j < n; j += CH / 32) {
+@@ -142,7 +142,7 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
+     auto fill = [&](int bi) {
+         const int r0 = bi * STEPS, n = min(STEPS, rows - r0);
+         Rows in;
+-        load_rows<16, 32>(P, cs, r0, n, ch, hv, p, in);
++        load_rows<NK, NV>(P, cs, r0, n, ch, hv, p, in);
+         front_rows(in, w, nea, dtb, n, p, stage + (bi & 1) * STAGE, xb);
+     };
+     // the chain's registers (gdn_tpr::chain<16, 32, 2, 16>'s)
+@@ -221,7 +221,7 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
+                     if (ys_out) ys_out[((size_t)(r0 + rr) * NV + hv) * DV + row] = o;
+                 }
+             }
+-            norm_rows<16, 32>(ysb[bi & 1], P, norm_w, eps, out, xs, r0, n, hv, rinv);  // on the chain: it would wait at the barrier
++            norm_rows<NK, NV>(ysb[bi & 1], P, norm_w, eps, out, xs, r0, n, hv, rinv);  // on the chain: it would wait at the barrier
+         }
+         __syncthreads();
+     }
+diff --git a/zig/src/families/flashnext/cuda_config.zig b/zig/src/families/flashnext/cuda_config.zig
+index 07b4ca64f..7375e98b5 100644
+--- a/zig/src/families/flashnext/cuda_config.zig
++++ b/zig/src/families/flashnext/cuda_config.zig
+@@ -122,7 +122,7 @@ pub const Mode = enum { affine, modelopt, tfq3, fp8 };
+ 
+ fn fp8Mismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]const u8 {
+     if (!holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "fp8" })) return "quantization_config.quant_method";
+-    if (given(quant, "activation_scheme")) |v| if (!holds(v, .{ .word = "dynamic" })) return "quantization_config.activation_scheme";
++    if (!holds(given(quant, "activation_scheme") orelse return "quantization_config.activation_scheme", .{ .word = "dynamic" })) return "quantization_config.activation_scheme";
+     const block = given(quant, "weight_block_size") orelse return "quantization_config.weight_block_size";
+     if (block != .array or block.array.items.len != 2 or !holds(block.array.items[0], .{ .int = 128 }) or !holds(block.array.items[1], .{ .int = 128 }))
+         return "quantization_config.weight_block_size";
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index e1f1741ff..f3b56eac5 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -34,7 +34,7 @@ pub const CW: usize = 2 * TOPK;
+ pub const MAX_S: usize = 32;
+ pub const MAX_M: usize = MAX_S * BLOCK;
+ pub const MAX_CTX: usize = 2048;
+-pub const STEP_ROWS: usize = batch.late_rows; // 256
++pub const STEP_ROWS: usize = MAX_M; // 256
+ pub const TAP_ROW: usize = taps_mod.layers.len * D * 2;
+ 
+ /// Device bytes per slot ring buffer (5 layers * K,V * 2048 window * 256 bf16).
+diff --git a/zig/src/families/flashnext/cuda_kv.zig b/zig/src/families/flashnext/cuda_kv.zig
+index c5f6d0958..5ff6b637e 100644
+--- a/zig/src/families/flashnext/cuda_kv.zig
++++ b/zig/src/families/flashnext/cuda_kv.zig
+@@ -203,12 +203,12 @@ test "a position's FP8 rows: 1,056 bytes a layer, 272-byte key rows and 256-byte
+     try std.testing.expectEqual(@as(usize, 3 * 256), valueRowAt(slotOf(1, 1)));
+ }
+ 
+-test "the README's per-token figures: 13 layers of 1,376 bytes, 17,888 fp8 against 30,784 bf16" {
++test "the README's per-token figures: 10 layers of 1,376 bytes, 13,760 fp8 against 23,680 bf16" {
+     const pooled = wt.index_dim * 2 / wt.index_ratio; // a block of 4 positions pools to one 256-byte row
+     try std.testing.expectEqual(@as(usize, 64), pooled);
+     try std.testing.expectEqual(@as(usize, 1376), Kv.fp8.position() + pooled);
+-    try std.testing.expectEqual(@as(usize, 17888), 13 * (Kv.fp8.position() + pooled));
+-    try std.testing.expectEqual(@as(usize, 30784), 13 * (Kv.bf16.position() + pooled));
++    try std.testing.expectEqual(@as(usize, 13760), wt.attn_n * (Kv.fp8.position() + pooled));
++    try std.testing.expectEqual(@as(usize, 23680), wt.attn_n * (Kv.bf16.position() + pooled));
+ }
+ 
+ test "the e4m3 table: 126 finite magnitudes, 448 at the top, 2^-9 at the bottom, NaN at 0x7F" {
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index b6c533eb1..0d5e96cca 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -263,7 +263,7 @@ pub fn Namespace(comptime Tri: type) type {
+                     .draft_probabilities = drafting,
+                     .floor_rates = !df_on,
+                     .streams_exact = true,
+-                    .hidden_rows = mtp_on,
++                    .hidden_rows = true,
+                     .batch_rows = if (drafting) mtp.round_rows else round_streams,
+                     .max_streams = round_streams,
+                     .draft_streams = drafting and (df_on or lanes_draft.batchHeads()),
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 4a4b298ec..a80d7bcf3 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -304,10 +304,10 @@ pub const Draft = struct {
+             }
+         };
+         var at = block.ptr;
+-        d.streams = Carve.take(driver, &at, if (with_head) d.rows_cap * wide * 2 else 0);
+-        d.out = Carve.take(driver, &at, if (with_head) wide * 2 else 0);
++        d.streams = if (with_head) Carve.take(driver, &at, d.rows_cap * wide * 2) else emptyBuf(driver);
++        d.out = if (with_head) Carve.take(driver, &at, wide * 2) else emptyBuf(driver);
+         d.logits = Carve.take(driver, &at, l.rows * vocab * 2);
+-        d.dlogits = Carve.take(driver, &at, draft_n * 2);
++        d.dlogits = if (draft_n > 0) Carve.take(driver, &at, draft_n * 2) else emptyBuf(driver);
+         d.best = Carve.take(driver, &at, bestBytes(l.rows));
+         d.saved = Carve.take(driver, &at, d.layout.saved);
+         if (late()) d.log = Carve.take(driver, &at, logBytes());
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index c795c322d..3434cfa9f 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -376,7 +376,13 @@ pub const Server = struct {
+         const a = srv.arena.allocator();
+         problem.* = blk: {
+             const dir = std.Io.Dir.cwd();
+-            const tok = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "tokenizer.json" }) catch break :blk "out of memory", a, .limited(256 << 20)) catch break :blk "the checkpoint has no tokenizer.json";
++            const tok = blk_tok: {
++                for ([_][]const u8{ "tokenizer.json", "tokenizer-compat/tokenizer.json", "tokenizer/tokenizer.json" }) |rel| {
++                    const p_tok = std.fs.path.join(a, &.{ srv.config.model_dir, rel }) catch break :blk "out of memory";
++                    if (dir.readFileAlloc(srv.io, p_tok, a, .limited(256 << 20))) |bytes| break :blk_tok bytes else |_| {}
++                }
++                break :blk "the checkpoint has no tokenizer.json";
++            };
+             const cfg_text = dir.readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "config.json" }) catch break :blk "out of memory", a, .limited(16 << 20)) catch break :blk "the checkpoint has no config.json";
+             const cfg = switch (json.parse(a, cfg_text) catch break :blk "out of memory") {
+                 .ok => |v| v,
+-- 
+2.43.0
+

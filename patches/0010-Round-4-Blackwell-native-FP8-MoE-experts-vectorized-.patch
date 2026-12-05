@@ -1,0 +1,215 @@
+From 9b4df40bf1eb935ab3c01edfd02fb082abc0ae99 Mon Sep 17 00:00:00 2001
+From: Alfonso fortunato <alfofed@gmail.com>
+Date: Sat, 5 Dec 2026 00:44:20 +0100
+Subject: [PATCH 10/11] Round 4: Blackwell native FP8 MoE experts, vectorized
+ DFlash2 attn/top16, SharedKey per-lane kv + graph telemetry
+
+---
+ zig/kernels/cuda/flashnext_dflash.cu          | 95 ++++++++++++++++---
+ zig/kernels/cuda/fp8_experts.cu               |  6 +-
+ .../families/flashnext/cuda_window_graph.zig  |  4 +-
+ 3 files changed, 88 insertions(+), 17 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_dflash.cu b/zig/kernels/cuda/flashnext_dflash.cu
+index d920b0b43..ed362b48b 100644
+--- a/zig/kernels/cuda/flashnext_dflash.cu
++++ b/zig/kernels/cuda/flashnext_dflash.cu
+@@ -174,10 +174,13 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+     float qv[GQA][4], m[GQA], l[GQA], acc[GQA][4];
+     for (int h = 0; h < GQA; ++h) {
+-        const __nv_bfloat16* qh = q + (long long)r * QH * HD + (kh * GQA + h) * HD + lane * 4;
++        const uint2 qraw = *reinterpret_cast<const uint2*>(q + (long long)r * QH * HD + (kh * GQA + h) * HD + lane * 4);
++        const __nv_bfloat16* qh = reinterpret_cast<const __nv_bfloat16*>(&qraw);
++#pragma unroll
+         for (int i = 0; i < 4; ++i) qv[h][i] = bf(qh[i]) * scale;
+         m[h] = -INFINITY;
+         l[h] = 0.f;
++#pragma unroll
+         for (int i = 0; i < 4; ++i) acc[h][i] = 0.f;
+     }
+     const __nv_bfloat16* K = ringK(rings[s], layer);
+@@ -185,7 +188,7 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     for (long long n = n0; n < n1; ++n) {
+         const __nv_bfloat16 *kr, *vr;
+         if (n < n_ctx) {
+-            const int slot = (int)((lo + n) % WIN);
++            const int slot = (int)((lo + n) & (WIN - 1));
+             kr = K + (long long)slot * KVW + kh * HD + lane * 4;
+             vr = V + (long long)slot * KVW + kh * HD + lane * 4;
+         } else {
+@@ -193,10 +196,15 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+             kr = kb + rb * KVW + kh * HD + lane * 4;
+             vr = vb + rb * KVW + kh * HD + lane * 4;
+         }
++        const uint2 kraw = *reinterpret_cast<const uint2*>(kr);
++        const uint2 vraw = *reinterpret_cast<const uint2*>(vr);
++        const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kraw);
++        const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vraw);
+         float kf[4], vf[4];
++#pragma unroll
+         for (int i = 0; i < 4; ++i) {
+-            kf[i] = bf(kr[i]);
+-            vf[i] = bf(vr[i]);
++            kf[i] = bf(kp[i]);
++            vf[i] = bf(vp[i]);
+         }
+         for (int h = 0; h < GQA; ++h) {
+             float d = qv[h][0] * kf[0] + qv[h][1] * kf[1] + qv[h][2] * kf[2] + qv[h][3] * kf[3];
+@@ -287,31 +295,88 @@ __device__ void takeBest(float* sv, int* si, int n, float* rv, int* ri, float* o
+ 
+ extern "C" __global__ void __launch_bounds__(256) df_top16_part(const __nv_bfloat16* __restrict__ logits, int cols, int offset,
+                                                                 float* __restrict__ pv, int* __restrict__ pi) {
+-    __shared__ float sv[CHUNK_COLS];
+-    __shared__ int si[CHUNK_COLS];
+-    __shared__ float rv[8];
+-    __shared__ int ri[16];
+-    const int r = blockIdx.x, c0 = blockIdx.y * CHUNK_COLS;
++    const int r = blockIdx.x;
++    if ((r & (BLOCK - 1)) == 0) return;  // anchor row t=0 is never read by selector
++    __shared__ float rv[2][8];
++    __shared__ int ri[2][8];
++    __shared__ int rtid[2][8];
++    __shared__ int win_tid[2];
++    const int c0 = blockIdx.y * CHUNK_COLS;
+     const int n = min(CHUNK_COLS, cols - c0);
+-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+-        sv[j] = bf(logits[(long long)r * cols + c0 + j]);
+-        si[j] = offset + c0 + j;
++    const int tid = threadIdx.x;
++    const int t0 = tid * 16;
++    float lv[16];
++    const __nv_bfloat16* row = logits + (long long)r * cols + c0;
++    if (t0 + 16 <= n && ((reinterpret_cast<uintptr_t>(row + t0) & 15u) == 0u)) {
++        const uint4 v0 = *reinterpret_cast<const uint4*>(row + t0);
++        const uint4 v1 = *reinterpret_cast<const uint4*>(row + t0 + 8);
++        const __nv_bfloat16* b0 = reinterpret_cast<const __nv_bfloat16*>(&v0);
++        const __nv_bfloat16* b1 = reinterpret_cast<const __nv_bfloat16*>(&v1);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) lv[k] = bf(b0[k]);
++#pragma unroll
++        for (int k = 0; k < 8; ++k) lv[8 + k] = bf(b1[k]);
++    } else {
++#pragma unroll
++        for (int k = 0; k < 16; ++k) lv[k] = (t0 + k < n) ? bf(row[t0 + k]) : -INFINITY;
+     }
+-    __syncthreads();
++    unsigned used = 0u;
++    float bv = -INFINITY;
++    int bi = 0x7fffffff, bk = -1;
++#pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        const int idx = offset + c0 + t0 + k;
++        if (t0 + k < n && better(lv[k], idx, bv, bi)) { bv = lv[k]; bi = idx; bk = k; }
++    }
++    const int w = tid >> 5, lane = tid & 31;
+     const long long base = ((long long)r * gridDim.y + blockIdx.y) * TOP;
+-    for (int t = 0; t < TOP; ++t) takeBest(sv, si, n, rv, ri, pv + base + t, pi + base + t);
++    for (int t = 0; t < TOP; ++t) {
++        const int p = t & 1;
++        float wbv = bv;
++        int wbi = bi, wbt = tid;
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, wbv, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, wbi, o), ot = __shfl_xor_sync(0xffffffffu, wbt, o);
++            if (better(ov, oi, wbv, wbi)) { wbv = ov; wbi = oi; wbt = ot; }
++        }
++        if (lane == 0) { rv[p][w] = wbv; ri[p][w] = wbi; rtid[p][w] = wbt; }
++        __syncthreads();
++        if (tid == 0) {
++            int best = 0;
++            for (int k = 1; k < 8; ++k)
++                if (better(rv[p][k], ri[p][k], rv[p][best], ri[p][best])) best = k;
++            pv[base + t] = rv[p][best];
++            pi[base + t] = ri[p][best];
++            win_tid[p] = rtid[p][best];
++        }
++        __syncthreads();
++        if (tid == win_tid[p] && bk >= 0) {
++            used |= (1u << bk);
++            bv = -INFINITY;
++            bi = 0x7fffffff;
++            bk = -1;
++#pragma unroll
++            for (int k = 0; k < 16; ++k) {
++                const int idx = offset + c0 + t0 + k;
++                if (t0 + k < n && ((used & (1u << k)) == 0u) && better(lv[k], idx, bv, bi)) { bv = lv[k]; bi = idx; bk = k; }
++            }
++        }
++    }
+ }
+ 
+ // chunks = ceil(248320 / 4096) = 61 <= 64.
+ extern "C" __global__ void __launch_bounds__(256) df_top16_merge(const float* __restrict__ pv, const int* __restrict__ pi, int chunks,
+                                                                  int* __restrict__ out) {
++    const int r = blockIdx.x;
++    if ((r & (BLOCK - 1)) == 0) return;  // anchor row t=0 is never read by selector
+     __shared__ float sv[64 * TOP];
+     __shared__ int si[64 * TOP];
+     __shared__ float rv[8];
+     __shared__ int ri[16];
+     __shared__ float ov[TOP];
+     __shared__ int oi[TOP];
+-    const int r = blockIdx.x, n = chunks * TOP;
++    const int n = chunks * TOP;
+     for (int j = threadIdx.x; j < n; j += blockDim.x) {
+         sv[j] = pv[(long long)r * n + j];
+         si[j] = pi[(long long)r * n + j];
+diff --git a/zig/kernels/cuda/fp8_experts.cu b/zig/kernels/cuda/fp8_experts.cu
+index 10c2492ba..a5b267520 100644
+--- a/zig/kernels/cuda/fp8_experts.cu
++++ b/zig/kernels/cuda/fp8_experts.cu
+@@ -49,7 +49,11 @@ __device__ __forceinline__ void compute_stage(float (&part)[M][NTW][4], const St
+ #pragma unroll
+       for (int j = 0; j < NTW; ++j) {
+         const uint32_t word = comp(st.w[m][h], j);
++#if TF_FP_NATIVE
++        mma(part[m][j], a0, a1, a2, a3, tf_common::e4m3x2(word), tf_common::e4m3x2(word >> 16));
++#else
+         mma(part[m][j], a0, a1, a2, a3, fp8pair(word), fp8pair(word >> 16));
++#endif
+       }
+     }
+ }
+@@ -94,7 +98,7 @@ __device__ __forceinline__ void k_loop(float (&acc)[M][1][NTW][4], const uint4*
+ }
+ 
+ template <int M, int EPI, int WARPS>
+-__global__ void __launch_bounds__(WARPS * 32)
++__global__ void __launch_bounds__(WARPS * 32, M == 1 ? 4 : 2)
+     fp8_expert_kernel(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint4* __restrict__ W,
+                       const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                       const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index f607410a0..0b63b903f 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -175,8 +175,8 @@ pub const SharedKey = struct {
+     pub fn initWithTaps(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool, taps: ?@import("cuda_taps.zig").Taps) SharedKey {
+         var h: Hash = .{};
+         var rows: usize = 0;
+-        if (lanes.len > 0) h.fixed(@intFromEnum(lanes[0].seq.kv));
+         for (lanes) |l| {
++            h.fixed(@intFromEnum(l.seq.kv));
+             h.fixed(l.rows);
+             h.geometry(.at(l.pos + l.rows, l.seq.cap));
+             h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
+@@ -267,12 +267,14 @@ pub fn Cache(comptime K: type) type {
+             if (c.map.getPtr(slot)) |h| {
+                 if (std.meta.eql(h.key, key)) {
+                     c.replays += 1;
++                    if (c.calls % 512 == 0) std.log.info("{s} graphs: {d} calls, {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.calls, c.captures, c.updates, c.replays, c.map.count() });
+                     return h.exec.launchOn(stream);
+                 }
+                 // the same pass at another length, sequence or lane: recorded again, the held graph updated in place
+                 refresh(stream, pass, &h.exec) catch |err| return c.fail(err, pass);
+                 h.key = key;
+                 c.updates += 1;
++                if (c.calls % 512 == 0) std.log.info("{s} graphs: {d} calls, {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.calls, c.captures, c.updates, c.replays, c.map.count() });
+                 return h.exec.launchOn(stream);
+             }
+             if (c.map.count() >= max_graphs) {
+-- 
+2.43.0
+

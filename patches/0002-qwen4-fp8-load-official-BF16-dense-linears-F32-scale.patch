@@ -1,0 +1,158 @@
+From 6e4370892f65e5a4b63aef317975c90b65d2f724 Mon Sep 17 00:00:00 2001
+From: Alfonso fortunato <alfofed@gmail.com>
+Date: Fri, 4 Dec 2026 09:26:43 +0100
+Subject: [PATCH 02/11] qwen4-fp8: load official BF16 dense linears, F32-scale
+ block-FP8 experts, and FP8 PLE
+
+---
+ .../flashnext/cuda_fp8_experts_load.zig       | 19 ++++--
+ .../flashnext/cuda_fp8_experts_load_test.zig  | 61 +++++++++++++++++--
+ 2 files changed, 69 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_fp8_experts_load.zig b/zig/src/families/flashnext/cuda_fp8_experts_load.zig
+index 0c4a0cf94..313d8df52 100644
+--- a/zig/src/families/flashnext/cuda_fp8_experts_load.zig
++++ b/zig/src/families/flashnext/cuda_fp8_experts_load.zig
+@@ -1,4 +1,4 @@
+-//! The MTP head's block-FP8 routed experts: E4M3 weights, BF16 128x128 weight_scale_inv, packed for Fp8Experts (W8A16).
++//! Block-FP8 routed experts: E4M3 weights with F32 or BF16 128x128 weight_scale_inv, packed for Fp8Experts (W8A16).
+ const std = @import("std");
+ const core = @import("core");
+ const cuda = @import("cuda");
+@@ -75,12 +75,21 @@ pub fn packExpert(a: std.mem.Allocator, store: anytype, prefix: []const u8, i: u
+     fx.packOne(out.down, try part(store, prefix, i, "down_proj", dims, width, out.down_scale), dims, width);
+ }
+ 
+-/// One projection's E4M3 weight [n, k]; its BF16 weight_scale_inv [n/128, k/128] widened (exactly) into `scale`.
++/// One projection's E4M3 weight [n, k]; its F32 or BF16 weight_scale_inv [n/128, k/128] widened (exactly) into `scale`.
+ fn part(store: anytype, prefix: []const u8, i: usize, name: []const u8, n: usize, k: usize, scale: []f32) ![]const u8 {
+     var buf: [512]u8 = undefined;
+-    const h = try core.quant.fp8.read(store, try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, i, name }), n, k, .bf16, null);
+-    try core.quant.fp8.widen(h.scale_inv, scale, true);
+-    return h.weight.bytes;
++    var sbuf: [544]u8 = undefined;
++    const module = try std.fmt.bufPrint(&buf, "{s}.experts.{d}.{s}", .{ prefix, i, name });
++    const w = try core.quant.fp8.weight(store, module, n, k, null);
++    const scale_name = try std.fmt.bufPrint(&sbuf, "{s}.{s}", .{ module, core.quant.fp8.scale_tail });
++    const st = try store.get(scale_name);
++    const dtype: core.safetensors.DType = switch (st.dtype) {
++        .f32, .bf16 => st.dtype,
++        else => return error.UnexpectedTensor,
++    };
++    const sc = try core.quant.fp8.scales(store, module, n, k, dtype, null);
++    try core.quant.fp8.widen(sc, scale, true);
++    return w.bytes;
+ }
+ 
+ test {
+diff --git a/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig b/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
+index d21967892..92b22224b 100644
+--- a/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
++++ b/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
+@@ -18,11 +18,12 @@ const width = 128; // NI: one scale block
+ const dims = 256; // D: two scale blocks
+ const projs = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
+ 
+-/// Two experts as the checkpoint stores them: E4M3 codes [expert][gate, up, down] and their BF16 scale_inv values.
++/// Two experts as the checkpoint stores them: E4M3 codes [expert][gate, up, down] and BF16 or F32 scale_inv values.
+ const Set = struct {
+     codes: [count][3][width * dims]u8,
+     scales: [count][3][2]u16, // gate / up [1, 2], down [2, 1]
+     values: [count][3][2]f32, // the scales' values, built in f32 and exact in BF16
++    f32_scales: bool = false,
+     releases: usize = 0,
+ 
+     fn init(s: *Set, seed: u64) void {
+@@ -60,7 +61,10 @@ const Set = struct {
+             const rest = tail[dot + 1 ..];
+             if (!std.mem.startsWith(u8, rest, proj)) continue;
+             if (std.mem.eql(u8, rest[proj.len..], ".weight")) return tensor(.f8_e4m3, shape(p, false), &s.codes[e][p]);
+-            if (std.mem.eql(u8, rest[proj.len..], ".weight_scale_inv")) return tensor(.bf16, shape(p, true), std.mem.sliceAsBytes(&s.scales[e][p]));
++            if (std.mem.eql(u8, rest[proj.len..], ".weight_scale_inv")) return if (s.f32_scales)
++                tensor(.f32, shape(p, true), std.mem.sliceAsBytes(&s.values[e][p]))
++            else
++                tensor(.bf16, shape(p, true), std.mem.sliceAsBytes(&s.scales[e][p]));
+         }
+         return error.MissingTensor;
+     }
+@@ -145,7 +149,7 @@ test "Flash Next expert loader: FP8 MTP experts: a hand-built 2-expert set packs
+     try want.expectOwned(owned);
+     owned.free();
+     try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
+-    // a NaN scale is refused, a F32 scale (as Drama 3 stores them) is not this layout; nothing stays on the device
++    // a NaN scale is refused; nothing stays on the device
+     s.scales[1][2][1] = 0x7fc0;
+     try std.testing.expectError(error.UnsupportedQuantization, experts.loadShape(ta, &d, s, "language_model.mtp.layers.0.mlp", 1, 0, dims, width, count));
+     try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
+@@ -200,16 +204,23 @@ fn fixture(dir: std.Io.Dir, entries: []const Entry) !void {
+ }
+ 
+ /// The set under the checkpoint's own names (mtp.layers.0...), which the store reaches as language_model.mtp...
+-fn setFixture(dir: std.Io.Dir, s: *const Set, names: std.mem.Allocator) !void {
++fn setFixtureNamed(dir: std.Io.Dir, s: *const Set, names: std.mem.Allocator, prefix: []const u8) !void {
+     var entries: [count * 3 * 2]Entry = undefined;
+     for (0..count) |e| for (projs, 0..) |proj, p| {
+         const at = (e * 3 + p) * 2;
+-        entries[at] = .{ .name = try std.fmt.allocPrint(names, "mtp.layers.0.mlp.experts.{d}.{s}.weight", .{ e, proj }), .dtype = "F8_E4M3", .shape = Set.shape(p, false), .data = &s.codes[e][p] };
+-        entries[at + 1] = .{ .name = try std.fmt.allocPrint(names, "mtp.layers.0.mlp.experts.{d}.{s}.weight_scale_inv", .{ e, proj }), .dtype = "BF16", .shape = Set.shape(p, true), .data = std.mem.sliceAsBytes(&s.scales[e][p]) };
++        entries[at] = .{ .name = try std.fmt.allocPrint(names, "{s}.experts.{d}.{s}.weight", .{ prefix, e, proj }), .dtype = "F8_E4M3", .shape = Set.shape(p, false), .data = &s.codes[e][p] };
++        entries[at + 1] = if (s.f32_scales)
++            .{ .name = try std.fmt.allocPrint(names, "{s}.experts.{d}.{s}.weight_scale_inv", .{ prefix, e, proj }), .dtype = "F32", .shape = Set.shape(p, true), .data = std.mem.sliceAsBytes(&s.values[e][p]) }
++        else
++            .{ .name = try std.fmt.allocPrint(names, "{s}.experts.{d}.{s}.weight_scale_inv", .{ prefix, e, proj }), .dtype = "BF16", .shape = Set.shape(p, true), .data = std.mem.sliceAsBytes(&s.scales[e][p]) };
+     };
+     try fixture(dir, &entries);
+ }
+ 
++fn setFixture(dir: std.Io.Dir, s: *const Set, names: std.mem.Allocator) !void {
++    return setFixtureNamed(dir, s, names, "mtp.layers.0.mlp");
++}
++
+ test "Flash Next expert loader: FP8 MTP experts: the weight store with default load threads takes the FP8 loop, not the threaded NVFP4 loader" {
+     _ = env.unsetenv("TF_FLASHNEXT_LOAD_THREADS"); // default: 8 threads, which an NVFP4 layer at world 1 takes
+     const s = try ta.create(Set);
+@@ -354,3 +365,41 @@ test "Flash Next expert loader: FP8 MTP experts: a failed upload wait drains the
+     try std.testing.expect(Waits.waits_at_free != std.math.maxInt(usize) and Waits.waits_at_free >= 1);
+     try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
+ }
++
++test "Flash Next expert loader: FP8 routed experts accept F32 weight_scale_inv and enforce 128-block alignment" {
++    const qwen4 = try fp8.Shape.of(wt.dims, wt.moe_w);
++    try std.testing.expectEqual(@as(usize, 524_288), qwen4.up);
++    try std.testing.expectEqual(@as(usize, 262_144), qwen4.down);
++    try std.testing.expectEqual(@as(usize, 128), qwen4.up_scale);
++    try std.testing.expectEqual(@as(usize, 64), qwen4.down_scale);
++    try std.testing.expectError(error.UnexpectedTensor, fp8.Shape.of(wt.dims, 500));
++
++    const s = try ta.create(Set);
++    defer ta.destroy(s);
++    s.init(0x35b);
++    s.f32_scales = true;
++    // Use an F32 value that cannot be represented exactly in BF16 to verify no BF16 truncation occurs.
++    s.values[0][0][0] = 0.37123456;
++    s.values[1][2][1] = 1.2345679;
++    const want = try Want.init(s);
++    defer want.deinit();
++    var arena = std.heap.ArenaAllocator.init(ta);
++    defer arena.deinit();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try setFixtureNamed(tmp.dir, s, arena.allocator(), "model.language_model.layers.0.mlp");
++    const path = try tmp.dir.realPathFileAlloc(io, ".", ta);
++    defer ta.free(path);
++    var store = try wt.Store.open(ta, io, path);
++    defer store.deinit();
++    Fake.reset();
++    var d = Fake.driver();
++    var owned = try experts.loadShape(ta, &d, &store, "language_model.model.layers.0.mlp", 1, 0, dims, width, count);
++    try want.expectOwned(owned);
++    owned.free();
++    try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
++
++    s.values[0][1][0] = std.math.inf(f32);
++    try std.testing.expectError(error.UnsupportedQuantization, experts.loadShape(ta, &d, s, "language_model.model.layers.0.mlp", 1, 0, dims, width, count));
++    try std.testing.expectEqual(@as(usize, 0), Fake.live_device);
++}
+-- 
+2.43.0
+

@@ -1,0 +1,299 @@
+From 816f3e090b7cfc43e6a2f51ad5562f81204b34f1 Mon Sep 17 00:00:00 2001
+From: Alfonso fortunato <alfofed@gmail.com>
+Date: Sat, 5 Dec 2026 00:59:21 +0100
+Subject: [PATCH 11/11] Round 5: honor DFlash2 config.is_causal attention mask,
+ fix Cache.run exec lifetime, add unit tests
+
+---
+ zig/kernels/cuda/flashnext_dflash.cu          |  7 +-
+ zig/src/families/flashnext/cuda_dflash.zig    |  1 +
+ .../families/flashnext/cuda_dflash_block.zig  |  1 +
+ .../families/flashnext/cuda_dflash_load.zig   | 78 +++++++++++++++++--
+ .../families/flashnext/cuda_window_graph.zig  |  6 +-
+ .../flashnext/cuda_window_graph_test.zig      | 52 +++++++++++++
+ 6 files changed, 135 insertions(+), 10 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_dflash.cu b/zig/kernels/cuda/flashnext_dflash.cu
+index ed362b48b..ebda0e8ef 100644
+--- a/zig/kernels/cuda/flashnext_dflash.cu
++++ b/zig/kernels/cuda/flashnext_dflash.cu
+@@ -159,7 +159,7 @@ extern "C" __global__ void df_swiglu(const __nv_bfloat16* __restrict__ gu, __nv_
+ // Chunked GQA (QH=16, KVH=2, GQA=8) ring + block attention. grid (S, KVH, CH), 256 threads (8 warps = 8 block rows).
+ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb,
+         const __nv_bfloat16* __restrict__ vb, const uint64_t* __restrict__ rings, const long long* __restrict__ starts,
+-        const long long* __restrict__ froms, int layer, float scale, float* __restrict__ pm, float* __restrict__ pl,
++        const long long* __restrict__ froms, int layer, float scale, int causal, float* __restrict__ pm, float* __restrict__ pl,
+         float* __restrict__ pacc) {
+     const int s = blockIdx.x, kh = blockIdx.y, c = blockIdx.z;
+     const int j = threadIdx.x >> 5, lane = threadIdx.x & 31;
+@@ -169,8 +169,9 @@ extern "C" __global__ void __launch_bounds__(256) df_attn_part(const __nv_bfloat
+     if (lo < froms[s]) lo = froms[s];
+     if (lo < 0) lo = 0;
+     const long long n_ctx = start > lo ? start - lo : 0;
+-    // Block-diffusion drafter: every block token attends causally to context (< start) and bidirectionally across the BLOCK tokens (cf. inkling2/dflash2.cu).
+-    const long long T = n_ctx + BLOCK, L = (T + CH - 1) / CH;
++    // Honor checkpoint config.is_causal (SGLang c19e9c7d _get_dflash_attention_type):
++    // RadixArk/Qwen4-35B-A3B-Dflash2 sets is_causal=true on all 5 sliding_attention layers.
++    const long long T = n_ctx + (causal ? (j + 1) : BLOCK), L = (T + CH - 1) / CH;
+     const long long n0 = (long long)c * L, n1 = n0 + L < T ? n0 + L : T;
+     float qv[GQA][4], m[GQA], l[GQA], acc[GQA][4];
+     for (int h = 0; h < GQA; ++h) {
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index ac272e044..c3afddf9d 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -130,6 +130,7 @@ pub const Drafter = struct {
+     pred: []u16 = &.{},
+     succ: []u16 = &.{},
+     tap_mode: taps_mod.Mode = .mean,
++    causal: bool = true,
+     temp: f64 = 1.0,
+     knobs: draw.Knobs = .{},
+     tap_rows: usize = MAX_CTX,
+diff --git a/zig/src/families/flashnext/cuda_dflash_block.zig b/zig/src/families/flashnext/cuda_dflash_block.zig
+index 94e080f61..fc39c665a 100644
+--- a/zig/src/families/flashnext/cuda_dflash_block.zig
++++ b/zig/src/families/flashnext/cuda_dflash_block.zig
+@@ -138,6 +138,7 @@ pub fn pass(dr: *Drafter, e: anytype, glue: anytype, S: usize) !void {
+             for ([_]u64{ dr.q, dr.kb, dr.vb, dr.rings, dr.starts, dr.froms }) |ptr| a.add(ptr);
+             a.add(@as(i32, @intCast(li)));
+             a.add(df.SCALE);
++            a.add(@as(i32, if (dr.causal) 1 else 0));
+             for ([_]u64{ dr.pm, dr.pl, dr.pacc }) |ptr| a.add(ptr);
+             try go(dr.k.attn_part, .{ .x = @intCast(S), .y = df.KVH, .z = df.CH }, 256, e, &a);
+             var b: cuda.Args = .{};
+diff --git a/zig/src/families/flashnext/cuda_dflash_load.zig b/zig/src/families/flashnext/cuda_dflash_load.zig
+index fb8263606..c2027f290 100644
+--- a/zig/src/families/flashnext/cuda_dflash_load.zig
++++ b/zig/src/families/flashnext/cuda_dflash_load.zig
+@@ -104,8 +104,10 @@ fn checkStrField(obj: std.json.ObjectMap, name: []const u8, want: []const u8) !v
+     if (v != .string or !std.mem.eql(u8, v.string, want)) return error.BadDrafterConfig;
+ }
+ 
+-/// Validate `dir/config.json` against Qwen4-35B-A3B-Dflash2 geometry and target tap IDs.
+-pub fn checkConfigBytes(gpa: std.mem.Allocator, bytes: []const u8) !void {
++/// Validate `dir/config.json` against Qwen4-35B-A3B-Dflash2 geometry, tap IDs, and causality.
++/// Resolves in-block causality with SGLang's `_get_dflash_attention_type` rule:
++/// explicit `is_causal` applies to all layers; unset defaults to causal for `sliding_attention`.
++pub fn resolveConfigCausal(gpa: std.mem.Allocator, bytes: []const u8) !bool {
+     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+     defer parsed.deinit();
+     if (parsed.value != .object) return error.BadDrafterConfig;
+@@ -150,14 +152,40 @@ pub fn checkConfigBytes(gpa: std.mem.Allocator, bytes: []const u8) !void {
+     for (tl.array.items, taps_mod.layers) |item, want| {
+         if (item != .integer or item.integer != @as(i64, @intCast(want))) return error.BadDrafterConfig;
+     }
++    var default_causal = true;
++    if (root.get("layer_types")) |lt| {
++        if (lt != .array or lt.array.items.len != df.LAYERS) return error.BadDrafterConfig;
++        const first = lt.array.items[0];
++        if (first != .string) return error.BadDrafterConfig;
++        if (std.mem.eql(u8, first.string, "sliding_attention")) {
++            default_causal = true;
++        } else if (std.mem.eql(u8, first.string, "full_attention")) {
++            default_causal = false;
++        } else return error.BadDrafterConfig;
++        for (lt.array.items[1..]) |item| {
++            if (item != .string or !std.mem.eql(u8, item.string, first.string)) return error.BadDrafterConfig;
++        }
++    }
++    if (root.get("is_causal")) |ic| {
++        return switch (ic) {
++            .bool => |b| b,
++            .null => default_causal,
++            else => error.BadDrafterConfig,
++        };
++    }
++    return default_causal;
++}
++
++pub fn checkConfigBytes(gpa: std.mem.Allocator, bytes: []const u8) !void {
++    _ = try resolveConfigCausal(gpa, bytes);
+ }
+ 
+-pub fn checkConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
++pub fn checkConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !bool {
+     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+     defer gpa.free(path);
+     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+     defer gpa.free(bytes);
+-    try checkConfigBytes(gpa, bytes);
++    return resolveConfigCausal(gpa, bytes);
+ }
+ 
+ fn maxPartBytes(e: anytype, layers: *const [df.LAYERS]df.LayerW, fc: cuda.qmmf.Weight, hproj: cuda.qmmf.Weight) usize {
+@@ -182,7 +210,7 @@ fn maxPartBytes(e: anytype, layers: *const [df.LAYERS]df.LayerW, fc: cuda.qmmf.W
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, bits: u8) !*Drafter {
+     if (bits != 0 and bits != 4) return error.BadDrafterBits;
+     if (wt.vocab != df.VOCAB) return error.TargetVocab;
+-    try checkConfig(gpa, io, dir);
++    const causal = try checkConfig(gpa, io, dir);
+     const checkpoint_digest = try core.checkpoint_identity.fullIdentity(gpa, io, dir);
+     const tap_mode = try taps_mod.tapMode();
+     const knobs = try @import("cuda_dflash_draw.zig").Knobs.load();
+@@ -240,6 +268,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, bit
+         .k = try df.Kernels.load(module),
+         .weights = wbuf,
+         .tap_mode = tap_mode,
++        .causal = causal,
+         .knobs = knobs,
+         .tap_rows = df.tapRows(e.chunk),
+         .log = log_n,
+@@ -459,3 +488,42 @@ test "flashnext dflash: addEntries rejects non-bf16 tensors and truncated offset
+     try addEntries(arena.allocator(), bf16_hdr, 4096, &ents);
+     try std.testing.expectEqual(@as(u64, 4096), ents.get("norm.weight").?.n);
+ }
++
++test "flashnext dflash: resolveConfigCausal honors explicit is_causal and sliding_attention default" {
++    const causal_true =
++        \\{"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,
++        \\"num_key_value_heads":2,"head_dim":128,"sliding_window":2048,"block_size":8,"vocab_size":248320,
++        \\"rope_theta":10000000,"rms_norm_eps":1e-6,"is_causal":true,
++        \\"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],
++        \\"dflash_config":{"block_size":8,"mask_token_id":248077,"conv_kernel_size":2,"conv_group_size":16,
++        \\"selector_rank":256,"selector_top_k":16,"target_layer_ids":[19,23,27,31,35]}}
++    ;
++    const causal_false =
++        \\{"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,
++        \\"num_key_value_heads":2,"head_dim":128,"sliding_window":2048,"block_size":8,"vocab_size":248320,
++        \\"rope_theta":10000000,"rms_norm_eps":1e-6,"is_causal":false,
++        \\"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],
++        \\"dflash_config":{"block_size":8,"mask_token_id":248077,"conv_kernel_size":2,"conv_group_size":16,
++        \\"selector_rank":256,"selector_top_k":16,"target_layer_ids":[19,23,27,31,35]}}
++    ;
++    const unset_sliding =
++        \\{"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,
++        \\"num_key_value_heads":2,"head_dim":128,"sliding_window":2048,"block_size":8,"vocab_size":248320,
++        \\"rope_theta":10000000,"rms_norm_eps":1e-6,
++        \\"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],
++        \\"dflash_config":{"block_size":8,"mask_token_id":248077,"conv_kernel_size":2,"conv_group_size":16,
++        \\"selector_rank":256,"selector_top_k":16,"target_layer_ids":[19,23,27,31,35]}}
++    ;
++    const unset_full =
++        \\{"hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,
++        \\"num_key_value_heads":2,"head_dim":128,"sliding_window":2048,"block_size":8,"vocab_size":248320,
++        \\"rope_theta":10000000,"rms_norm_eps":1e-6,
++        \\"layer_types":["full_attention","full_attention","full_attention","full_attention","full_attention"],
++        \\"dflash_config":{"block_size":8,"mask_token_id":248077,"conv_kernel_size":2,"conv_group_size":16,
++        \\"selector_rank":256,"selector_top_k":16,"target_layer_ids":[19,23,27,31,35]}}
++    ;
++    try std.testing.expect(try resolveConfigCausal(std.testing.allocator, causal_true));
++    try std.testing.expect(!(try resolveConfigCausal(std.testing.allocator, causal_false)));
++    try std.testing.expect(try resolveConfigCausal(std.testing.allocator, unset_sliding));
++    try std.testing.expect(!(try resolveConfigCausal(std.testing.allocator, unset_full)));
++}
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 0b63b903f..de4ffe282 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -287,8 +287,10 @@ pub fn Cache(comptime K: type) type {
+                 return pass.run();
+             }
+             var exec = capture(stream, pass) catch |err| return c.fail(err, pass);
+-            errdefer exec.deinit();
+-            try c.map.put(gpa, slot, .{ .key = key, .exec = exec });
++            c.map.put(gpa, slot, .{ .key = key, .exec = exec }) catch |err| {
++                exec.deinit();
++                return err;
++            };
+             c.captures += 1;
+             if (c.captures % 64 == 1) std.log.info("{s} graphs: {d} calls, {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.calls, c.captures, c.updates, c.replays, c.map.count() });
+             try exec.launchOn(stream);
+diff --git a/zig/src/families/flashnext/cuda_window_graph_test.zig b/zig/src/families/flashnext/cuda_window_graph_test.zig
+index 4183d94e9..d3138c063 100644
+--- a/zig/src/families/flashnext/cuda_window_graph_test.zig
++++ b/zig/src/families/flashnext/cuda_window_graph_test.zig
+@@ -14,6 +14,7 @@ const Fake = struct {
+     var launches: usize = 0;
+     var eager: usize = 0;
+     var destroyed: usize = 0;
++    var fail_launch = false;
+     var verdict: abi.ExecUpdateResult = .success;
+     var current: [2]u64 = .{ 0, 0 };
+     var graphs: [16][2]u64 = @splat(.{ 0, 0 });
+@@ -29,6 +30,7 @@ const Fake = struct {
+         launches = 0;
+         eager = 0;
+         destroyed = 0;
++        fail_launch = false;
+         verdict = .success;
+         current = .{ 0, 0 };
+         graphs = @splat(.{ 0, 0 });
+@@ -46,6 +48,8 @@ const Fake = struct {
+         d.api.cuGraphUpload = upload;
+         d.api.cuGraphLaunch = launch;
+         d.api.cuGraphExecDestroy = execDestroy;
++        d.api.cuGetErrorName = errName;
++        d.api.cuGetErrorString = errText;
+     }
+ 
+     fn emit(payload: [2]u64) void {
+@@ -88,6 +92,7 @@ const Fake = struct {
+         return 0;
+     }
+     fn launch(exec: abi.GraphExec, _: abi.Stream) callconv(.c) abi.Result {
++        if (fail_launch) return abi.error_not_ready;
+         launches += 1;
+         emit(execs[@intFromPtr(exec)]);
+         return 0;
+@@ -96,6 +101,14 @@ const Fake = struct {
+         destroyed += 1;
+         return 0;
+     }
++    fn errName(_: abi.Result, out_s: *?[*:0]const u8) callconv(.c) abi.Result {
++        out_s.* = "CUDA_ERROR_INVALID_VALUE";
++        return 0;
++    }
++    fn errText(_: abi.Result, out_s: *?[*:0]const u8) callconv(.c) abi.Result {
++        out_s.* = "injected launch failure";
++        return 0;
++    }
+ };
+ 
+ /// A pass whose argument pair is kept in its graph; eager runs emit it directly.
+@@ -391,3 +404,42 @@ test "shared window keys: any lane's layer at a new address is a new key on the
+     }
+     try t.expectEqual(base, sharedKey(&lanes));
+ }
++
++test "window graph cache: first-launch error keeps map ownership and destroys exec exactly once" {
++    Fake.reset();
++    var d: cuda.Driver = undefined;
++    Fake.install(&d);
++    const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(1) };
++    var c: wg.Cache(wg.Key) = .{};
++    const k = key(1, 4, 10);
++    // First call records slot as seen and runs eagerly.
++    try c.run(t.allocator, stream, k, Pass{ .payload = .{ 11, 22 } });
++    try t.expectEqual(@as(usize, 0), Fake.destroyed);
++    // Second call captures, inserts into map, then fails on first launchOn.
++    Fake.fail_launch = true;
++    try t.expectError(error.NotReady, c.run(t.allocator, stream, k, Pass{ .payload = .{ 11, 22 } }));
++    try t.expectEqual(@as(u64, 1), c.captures);
++    try t.expectEqual(@as(usize, 1), c.map.count());
++    try t.expectEqual(@as(usize, 0), Fake.destroyed);
++    // Subsequent replay with launch restored succeeds using the live cached handle.
++    Fake.fail_launch = false;
++    try c.run(t.allocator, stream, k, Pass{ .payload = .{ 11, 22 } });
++    try t.expectEqual(@as(u64, 1), c.replays);
++    try t.expectEqual(@as(usize, 0), Fake.destroyed);
++    // Clearing destroys the handle exactly once (no double-free / dangling handle).
++    c.clear(t.allocator);
++    try t.expectEqual(@as(usize, 1), Fake.destroyed);
++}
++
++test "shared window keys: changing only a later lane's kv dtype changes the key" {
++    var d: cuda.Driver = undefined;
++    const q0: Seq = .at(1, 0x1000_0000);
++    const q1: Seq = .at(2, 0x2000_0000);
++    var b0: [2 * linear_n + 4 * attn_n]cuda.DeviceBuffer = undefined;
++    var b1: [2 * linear_n + 4 * attn_n]cuda.DeviceBuffer = undefined;
++    var lanes = [_]parts.Lane{ laneOf(&d, &q0, &b0), laneOf(&d, &q1, &b1) };
++    const base = sharedKey(&lanes);
++    lanes[1].seq.kv = .fp8;
++    const changed = sharedKey(&lanes);
++    try t.expect(!std.meta.eql(base, changed));
++}
+-- 
+2.43.0
+

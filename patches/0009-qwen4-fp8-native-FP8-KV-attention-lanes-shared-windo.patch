@@ -1,0 +1,289 @@
+From 7b96a70759023fb70dd82817f490cbb527769dd4 Mon Sep 17 00:00:00 2001
+From: Alfonso fortunato <alfofed@gmail.com>
+Date: Sat, 5 Dec 2026 00:03:16 +0100
+Subject: [PATCH 09/11] qwen4-fp8: native FP8 KV attention lanes, shared window
+ graph unlock, and DFlash2 graph lifetime fix
+
+---
+ zig/kernels/cuda/flashnext_attn_lanes.cuh     | 24 +++++++++++++++++
+ .../families/flashnext/cuda_batch_lanes.zig   | 21 ++++++++++-----
+ zig/src/families/flashnext/cuda_dflash.zig    |  1 +
+ .../families/flashnext/cuda_dflash_block.zig  |  8 +++---
+ .../families/flashnext/cuda_dflash_load.zig   |  1 +
+ zig/src/families/flashnext/cuda_glue.zig      | 27 +++++++++++++++++++
+ .../flashnext/cuda_prompt_windows.zig         |  2 +-
+ .../families/flashnext/cuda_window_graph.zig  |  9 +++++--
+ zig/src/platform/environment.zig              |  2 +-
+ 9 files changed, 82 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_attn_lanes.cuh b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+index fac886996..aa2f14544 100644
+--- a/zig/kernels/cuda/flashnext_attn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+@@ -62,3 +62,27 @@ extern "C" __global__ void __launch_bounds__(256)
+                                        fn_lanes::pos(LI, l), SC + static_cast<long long>(r0) * NB, NB, RATIO, TOP, rows,
+                                        Pg{});
+ }
++
++// fn_attn_prep_kv8 over a shared round's rows: each row's fp8 caches and position from its lane.
++extern "C" __global__ void __launch_bounds__(256)
++    fn_attn_prep_lanes_kv8(const __nv_bfloat16* __restrict__ P, const unsigned long long* __restrict__ LP,
++                           const int* __restrict__ LI, const float* __restrict__ QW, const float* __restrict__ KW,
++                           const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
++                           __nv_bfloat16* __restrict__ IQ, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    const int l = fn_lanes::lane(LI, blockIdx.x);
++    fn_attn_prep_body<false, true>(P, fn_lanes::shift(LI, l), QW, KW, IW, INV, Q, fn_lanes::at(LP, l, 0),
++                                   fn_lanes::at(LP, l, 1), IQ, fn_lanes::at(LP, l, 2), eps, PW, NQ, NKV, NI, IHD, HALF,
++                                   nullptr, 0, 0, Pg{});
++}
++
++// fn_attn_chunks_kv8 over a shared round's rows: each row's fp8 keys and values from its lane.
++extern "C" __global__ void __launch_bounds__(128)
++    fn_attn_chunks_lanes_kv8(const __nv_bfloat16* __restrict__ Q, const unsigned long long* __restrict__ LP,
++                             const int* __restrict__ LI, float* __restrict__ PO, float* __restrict__ PM,
++                             float* __restrict__ PL, const int* __restrict__ IDS, const int* __restrict__ NKR,
++                             const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
++                             int QSA) {
++    const int l = fn_lanes::lane(LI, blockIdx.x);
++    attn_chunks<1, true, false, false, true>(Q, fn_lanes::at(LP, l, 0), fn_lanes::at(LP, l, 1), fn_lanes::shift(LI, l),
++                                             PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
++}
+diff --git a/zig/src/families/flashnext/cuda_batch_lanes.zig b/zig/src/families/flashnext/cuda_batch_lanes.zig
+index 20d16f1e0..445563338 100644
+--- a/zig/src/families/flashnext/cuda_batch_lanes.zig
++++ b/zig/src/families/flashnext/cuda_batch_lanes.zig
+@@ -38,10 +38,10 @@ pub fn rollbackOnly(k: *const Keep) bool {
+     return true;
+ }
+ 
+-/// TF_FLASHNEXT_ATTN_LANES=1: a shared round's attention in one launch a kernel for every lane (else a lane at a time).
++/// TF_FLASHNEXT_ATTN_LANES=1 (default): a shared round's attention in one launch a kernel for every lane (=0: a lane at a time).
+ fn attnLanesOn() bool {
+     // the startup check refused every malformed value already, so a plain default stands here
+-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_ATTN_LANES", false) catch false;
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_ATTN_LANES", true) catch true;
+ }
+ 
+ fn cdiv(a: usize, b: usize) usize {
+@@ -71,9 +71,9 @@ pub fn useAttn(pass: anytype, n: usize) bool {
+     if (wt.index_heads != 4 or pass.tri.lanesGlue() == null) return false;
+     // its launches take the whole layer's heads; a rank's half under the head split goes lane by lane
+     if (!pass.m.layers[0].heads.eql(.full)) return false;
++    const kv_kind = pass.lanes[0].seq.kv;
+     for (pass.lanes) |l| {
+-        // fp8 caches (--kv-cache fp8) go lane by lane: the one-launch kernels read bf16 rows
+-        if (l.seq.media != null or l.seq.pg.pt != 0 or l.seq.kv != .bf16 or l.rows == 0 or l.rows > glue.ahead_rows) return false;
++        if (l.seq.media != null or l.seq.pg.pt != 0 or l.seq.kv != kv_kind or l.rows == 0 or l.rows > glue.ahead_rows) return false;
+         if (l.seq.kc.len > wt.layers_n / 4 or l.seq.scores != pass.lanes[0].seq.scores or l.pos + l.rows > l.seq.cap) return false;
+     }
+     return true;
+@@ -114,13 +114,22 @@ pub fn attn(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
+     // one stride for every lane's rows of the engine's block scores (reserved for the longest cache)
+     const nb = state.scoreStride(cap);
+     const scores = pass.lanes[0].seq.scores;
+-    try g.attnPrepLanes(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
++    const fp8 = pass.lanes[0].seq.kv == .fp8;
++    if (fp8) {
++        try g.attnPrepLanesKv8(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
++    } else {
++        try g.attnPrepLanes(pass.stream, pa, lp, li, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, s.iq, wt.eps, n);
++    }
+     try g.qsaPoolLanes(pass.stream, lp, li, lw.ik_scale.ptr, s.inv, wt.eps, pass.lanes.len, max_rows);
+     if (max_blocks > 0) try g.qsaScoresLanes(pass.stream, s.iq, lp, li, scores, nb, pass.lanes.len, max_rows, max_blocks);
+     var a: cuda.Args = .{};
+     inline for (.{ scores, li, s.qids, s.qnk, s.qspr, cint(nb), cint(wt.index_idw), cint(wt.index_top), cint(wt.index_ratio) }) |v| a.add(v);
+     try cuda.launch.launch(pass.k.select_lanes, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 1024 } }, pass.stream, &a);
+-    try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
++    if (fp8) {
++        try g.attnChunksLanesKv8(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
++    } else {
++        try g.attnChunksLanes(pass.stream, s.q, lp, li, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, n, wt.kv_heads, chunks);
++    }
+     try g.attnMergeLanes(pass.stream, s.po, s.pm, s.pl, li, s.ao, s.qnk, s.qspr, n, wt.kv_heads);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index 179169ee1..ac272e044 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -192,6 +192,7 @@ pub const Drafter = struct {
+     block_graphs: [MAX_S]?cuda.graph.Exec = @splat(null),
+     graph_captures: u64 = 0,
+     graph_replays: u64 = 0,
++    graph_on: bool = true,
+     graph_off: bool = false,
+ 
+     pub fn deinit(dr: *Drafter) void {
+diff --git a/zig/src/families/flashnext/cuda_dflash_block.zig b/zig/src/families/flashnext/cuda_dflash_block.zig
+index b9f01dbec..94e080f61 100644
+--- a/zig/src/families/flashnext/cuda_dflash_block.zig
++++ b/zig/src/families/flashnext/cuda_dflash_block.zig
+@@ -80,7 +80,7 @@ fn fallbackEager(dr: *Drafter, e: anytype, glue: anytype, S: usize, err: anyerro
+ 
+ /// Capture (once per `S`) and replay the 5-layer DFlash2 block pass as a CUDA graph when enabled.
+ pub fn runPass(dr: *Drafter, e: anytype, glue: anytype, S: usize) !void {
+-    if (!df.graphEnabled() or dr.graph_off or S == 0 or S > df.MAX_S) return pass(dr, e, glue, S);
++    if (!dr.graph_on or dr.graph_off or S == 0 or S > df.MAX_S) return pass(dr, e, glue, S);
+     if (dr.block_graphs[S - 1]) |ex| {
+         dr.graph_replays += 1;
+         return ex.launchOn(e.stream.*);
+@@ -96,8 +96,10 @@ pub fn runPass(dr: *Drafter, e: anytype, glue: anytype, S: usize) !void {
+     var graph = cuda.graph.endCapture(e.stream.*) catch |err| return fallbackEager(dr, e, glue, S, err);
+     defer graph.deinit();
+     var exec = graph.instantiate() catch |err| return fallbackEager(dr, e, glue, S, err);
+-    errdefer exec.deinit();
+-    exec.upload(e.stream.*) catch |err| return fallbackEager(dr, e, glue, S, err);
++    exec.upload(e.stream.*) catch |err| {
++        exec.deinit();
++        return fallbackEager(dr, e, glue, S, err);
++    };
+     dr.block_graphs[S - 1] = exec;
+     dr.graph_captures += 1;
+     std.log.info("flashnext: DFlash2 CUDA graph captured for S={d} (captures={d})", .{ S, dr.graph_captures });
+diff --git a/zig/src/families/flashnext/cuda_dflash_load.zig b/zig/src/families/flashnext/cuda_dflash_load.zig
+index dac9cb94f..fb8263606 100644
+--- a/zig/src/families/flashnext/cuda_dflash_load.zig
++++ b/zig/src/families/flashnext/cuda_dflash_load.zig
+@@ -386,6 +386,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, bit
+     var hb = try cuda.HostBuffer.alloc(d, pb);
+     errdefer hb.free();
+     dr.pin_host = hb;
++    dr.graph_on = df.graphEnabled();
+     const hbSlice = struct {
+         fn of(buf: []u8, off: usize, comptime T: type, count: usize) []T {
+             const raw: [*]align(16) u8 = @ptrCast(@alignCast(buf.ptr + off));
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 982982eaf..8355d3cff 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -75,9 +75,11 @@ const Fns = struct {
+     chunks_ahead_paged: cuda.Function,
+     /// A shared round's lanes in one launch a kernel (flashnext_attn_lanes.cuh, TF_FLASHNEXT_ATTN_LANES=1).
+     prep_lanes: cuda.Function,
++    prep_lanes_kv8: cuda.Function,
+     pool_lanes: cuda.Function,
+     scores_lanes: cuda.Function,
+     chunks_lanes: cuda.Function,
++    chunks_lanes_kv8: cuda.Function,
+     merge_lanes: cuda.Function,
+     chunks_one_paged: cuda.Function,
+     fused_paged: cuda.Function,
+@@ -174,9 +176,11 @@ pub const Glue = struct {
+             .scores_paged = try g.attn.function("fn_qsa_scores_paged"),
+             .chunks_ahead_paged = try g.attn.function("fn_attn_chunks_ahead_paged"),
+             .prep_lanes = try g.attn.function("fn_attn_prep_lanes"),
++            .prep_lanes_kv8 = try g.attn.function("fn_attn_prep_lanes_kv8"),
+             .pool_lanes = try g.attn.function("fn_qsa_pool_lanes"),
+             .scores_lanes = try g.attn.function("fn_qsa_scores_lanes"),
+             .chunks_lanes = try g.attn.function("fn_attn_chunks_lanes"),
++            .chunks_lanes_kv8 = try g.attn.function("fn_attn_chunks_lanes_kv8"),
+             .merge_lanes = try g.attn.function("fn_attn_merge_lanes"),
+             .chunks_one_paged = try g.attn.function("fn_attn_chunks_one_paged"),
+             .fused_paged = try g.attn.function("fn_attn_fused_paged"),
+@@ -191,6 +195,7 @@ pub const Glue = struct {
+         try g.f.fused.allowDynamicShared(oneSmem());
+         try g.f.chunks_ahead_paged.allowDynamicShared(chunkSmem(2));
+         try g.f.chunks_lanes.allowDynamicShared(chunkSmem(2));
++        try g.f.chunks_lanes_kv8.allowDynamicShared(oneSmem());
+         try g.f.chunks_one_paged.allowDynamicShared(oneSmem());
+         try g.f.fused_paged.allowDynamicShared(oneSmem());
+         try g.f.chunks_kv8.allowDynamicShared(oneSmem());
+@@ -378,6 +383,16 @@ pub const Glue = struct {
+         try go(g.f.prep_lanes, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+     }
+ 
++    /// attnPrepKv8 over the round's `rows` rows, each into its lane's fp8 caches at its lane's positions.
++    pub fn attnPrepLanesKv8(g: *const Glue, s: cuda.Stream, proj: u64, lp: u64, li: u64, q_scale: u64, k_scale: u64, i_scale: u64, inv: u64, q: u64, iq: u64, eps: f32, rows: usize) !void {
++        if (wt.head_dim != tile_head_dim) return error.RowShape;
++        var a: cuda.Args = .{};
++        ptrs(&a, &.{ proj, lp, li, q_scale, k_scale, i_scale, inv, q, iq });
++        a.add(eps);
++        ints(&a, &.{ wt.proj_n, wt.q_heads, wt.kv_heads, wt.index_heads, wt.index_dim, wt.half });
++        try go(g.f.prep_lanes_kv8, s, .{ rows, wt.q_heads + wt.kv_heads + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
++    }
++
+     /// qsaPool for `lanes` lanes of up to `max_rows` rows each.
+     pub fn qsaPoolLanes(g: *const Glue, s: cuda.Stream, lp: u64, li: u64, k_scale: u64, inv: u64, eps: f32, lanes: usize, max_rows: usize) !void {
+         var a: cuda.Args = .{};
+@@ -408,6 +423,18 @@ pub const Glue = struct {
+         try go(g.f.chunks_lanes, s, .{ rows, kv, chunks }, 128, chunkSmem(2), &a);
+     }
+ 
++    /// attnChunksKv8 (sparse, one buffer) over the round's rows, up to `chunks` chunks a row.
++    pub fn attnChunksLanesKv8(g: *const Glue, s: cuda.Stream, q: u64, lp: u64, li: u64, po: u64, pm: u64, pl: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, chunks: usize) !void {
++        const group = wt.q_heads / kv;
++        if (group > tile_heads) return error.RowShape;
++        var a: cuda.Args = .{};
++        ptrs(&a, &.{ q, lp, li, po, pm, pl, ids, nk, sparse });
++        ints(&a, &.{ wt.q_heads, kv, group, 512, wt.nch });
++        a.add(@as(f32, 0.0625));
++        ints(&a, &.{ wt.index_idw, 1 });
++        try go(g.f.chunks_lanes_kv8, s, .{ rows, kv, chunks }, 128, oneSmem(), &a);
++    }
++
+     /// attnMerge (sparse) over the round's rows.
+     pub fn attnMergeLanes(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, li: u64, out: u64, nk: u64, sparse: u64, rows: usize, kv: usize) !void {
+         var a: cuda.Args = .{};
+diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
+index b0ed31603..c5d034ea9 100644
+--- a/zig/src/families/flashnext/cuda_prompt_windows.zig
++++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
+@@ -74,7 +74,7 @@ pub fn windowsWithTaps(e: *Engine, comptime Tri: type, tri: Tri, wins: []const W
+     const media = for (wins) |w| {
+         if (w.seq.media != null) break true;
+     } else false;
+-    if (window_graph.enabled() and reads == .none and p.m.pocket == null and e.collective == null and !media) {
++    if (window_graph.enabled() and p.m.pocket == null and e.collective == null and !media) {
+         // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
+         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
+         const key = window_graph.SharedKey.initWithTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, taps);
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 1ccd1d70f..f607410a0 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -7,7 +7,7 @@ const wt = @import("cuda_prompt_wt.zig");
+ // A key holds every host value its kernels take; uploads stay outside the graph (stageWindow); caches clear on realloc.
+ 
+ /// Graphs a cache holds at most; past it the cache starts over (finished sequences' graphs stay until then).
+-const max_graphs = 128;
++const max_graphs = 256;
+ 
+ var gens = std.atomic.Value(u64).init(1);
+ 
+@@ -175,6 +175,7 @@ pub const SharedKey = struct {
+     pub fn initWithTaps(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool, taps: ?@import("cuda_taps.zig").Taps) SharedKey {
+         var h: Hash = .{};
+         var rows: usize = 0;
++        if (lanes.len > 0) h.fixed(@intFromEnum(lanes[0].seq.kv));
+         for (lanes) |l| {
+             h.fixed(l.rows);
+             h.geometry(.at(l.pos + l.rows, l.seq.cap));
+@@ -274,7 +275,11 @@ pub fn Cache(comptime K: type) type {
+                 c.updates += 1;
+                 return h.exec.launchOn(stream);
+             }
+-            if (c.map.count() >= max_graphs or c.seen.count() >= 4 * max_graphs) c.clear(gpa);
++            if (c.map.count() >= max_graphs) {
++                c.clear(gpa);
++            } else if (c.seen.count() >= 4 * max_graphs) {
++                c.seen.clearRetainingCapacity();
++            }
+             if (!c.seen.contains(slot)) {
+                 try c.seen.put(gpa, slot, {});
+                 return pass.run();
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b186a5028..982957227 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -294,7 +294,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_SPLIT_DENSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_SHARD_HEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_FUSED_SPLIT", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+-    .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_ATTN_LANES", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_WARM_AHEAD", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_TABLE_WARM", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
+     .{ .name = "TF_FLASHNEXT_GATHER_EARLY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (1: one pooled n-gram gather a shared pass; default 0)" },
+-- 
+2.43.0
+

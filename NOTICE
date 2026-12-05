@@ -1,0 +1,73 @@
+Qwen4-35B-A3B-FP8 on one DGX Spark with TensorFold
+Copyright 2026 MiaAI-Lab
+
+This project's own code, scripts and documentation are licensed under the Apache
+License, Version 2.0 (see LICENSE).
+
+This project builds on third-party work that keeps its own license:
+
+TensorFold
+  https://github.com/ashhart/TensorFold (commit 3d0b1b5043a04b595c9ec5241af0f731054613df)
+  Copyright 2026 TensorFold contributors. Apache License, Version 2.0 from 0.6.0; code written before 0.6.0 keeps its
+  MIT notice (below). TensorFold's NOTICE reads: "TensorFold / Copyright 2026 TensorFold contributors /
+  https://github.com/ashhart/TensorFold".
+  scripts/prepare.sh builds TensorFold's Zig engine (tensorfold-native) from TensorFold's source at the commit pinned
+  in scripts/config.sh; the image carries that build in /opt/tensorfold and TensorFold's LICENSE, LICENSES/, NOTICE and
+  THIRD_PARTY_NOTICES.md in /opt/tensorfold/share/doc/tensorfold. The files in patches/ modify TensorFold's source and
+  are applied to it with git apply before the build. The changes in patches/ are this project's work under the Apache
+  License, Version 2.0; the TensorFold code they modify, and quote as diff context, stays under TensorFold's licenses:
+  Apache-2.0, and for code written before 0.6.0 also its MIT notice (TensorFold's LICENSES/MIT.txt), so keep
+  TensorFold's NOTICE and this copyright and permission notice with any copy of a patched tree:
+
+    Copyright (c) 2026 TensorFold contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Zig
+  https://ziglang.org
+  Copyright (c) Zig contributors. The MIT License (Expat). Zig is developed by the Zig Software Foundation and the
+  Zig contributors.
+  The image build downloads Zig 0.17.0 (zig-aarch64-linux-0.17.0.tar.xz, checked against its sha256) to compile
+  TensorFold's Zig engine; the compiler is used in the build stage only and is not part of the published image.
+
+xgrammar and dlpack (inside libtfgrammar.so)
+  https://github.com/mlc-ai/xgrammar (MLC-AI team), https://github.com/dmlc/dlpack (DLPack contributors). Apache License, Version 2.0.
+  scripts/prepare.sh builds libtfgrammar.so from the patched TensorFold tree over xgrammar v0.2.8 (commit
+  97787376faee5ed8466cfad57c99855e4ce2f6aa) and installs xgrammar's and dlpack's LICENSE and NOTICE files in
+  /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar.
+
+libjpeg-turbo and libwebp
+  https://libjpeg-turbo.org (3.1.4.1, IJG / BSD-3-Clause / zlib) and https://chromium.googlesource.com/webm/libwebp
+  (1.6.0, BSD-3-Clause). Built from pinned source tarballs in scripts/prepare.sh for JPEG and WebP decoding, with
+  license texts installed under /opt/tensorfold/share/doc/tensorfold/LICENSES-codecs.
+
+Model files (local folders; not included in this repository or its image)
+  Target model: Qwen/Qwen4-35B-A3B-FP8 (https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), Apache License, Version 2.0.
+  Draft model: RadixArk/Qwen4-35B-A3B-Dflash2 (https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+  Both folders are mounted read-only into the container; nothing of them is copied, modified or redistributed by this project.
+
+Third-party software in the image
+  The image scripts/prepare.sh builds is based on NVIDIA's PyTorch container nvcr.io/nvidia/pytorch:26.07-py3. The NVIDIA
+  software in it is governed by the NVIDIA Software License Agreement
+  (https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/) and the Product-Specific
+  Terms for NVIDIA AI Products (https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/),
+  which the container prints at every start; by running the image you accept them. This project's Apache-2.0 license covers its own
+  work only, not the software in the image.
+
+See CREDITS.md for everyone this project builds on.

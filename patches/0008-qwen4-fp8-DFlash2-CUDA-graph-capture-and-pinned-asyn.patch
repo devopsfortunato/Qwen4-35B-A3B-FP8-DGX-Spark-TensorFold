@@ -1,0 +1,212 @@
+From 6095e3ad34866a76719d148d84c43698200b8865 Mon Sep 17 00:00:00 2001
+From: Alfonso fortunato <alfofed@gmail.com>
+Date: Fri, 4 Dec 2026 23:10:54 +0100
+Subject: [PATCH 08/11] qwen4-fp8: DFlash2 CUDA graph capture and pinned async
+ host staging
+
+---
+ zig/src/families/flashnext/cuda_dflash.zig    | 43 +++++++++++++------
+ .../families/flashnext/cuda_dflash_block.zig  | 37 ++++++++++++++++
+ .../families/flashnext/cuda_dflash_load.zig   | 29 +++++++++++--
+ zig/src/platform/environment.zig              |  1 +
+ 4 files changed, 94 insertions(+), 16 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_dflash.zig b/zig/src/families/flashnext/cuda_dflash.zig
+index f3b56eac5..179169ee1 100644
+--- a/zig/src/families/flashnext/cuda_dflash.zig
++++ b/zig/src/families/flashnext/cuda_dflash.zig
+@@ -48,6 +48,10 @@ pub fn confidence() !f64 {
+     return @import("sys").environment.read(f64, "TF_FLASHNEXT_DRAFT_CONFIDENCE", 0.7);
+ }
+ 
++pub fn graphEnabled() bool {
++    return @import("sys").environment.read(bool, "TF_FLASHNEXT_DFLASH_GRAPH", true) catch true;
++}
++
+ pub const Kernels = struct {
+     tap: cuda.Function,
+     norm: cuda.Function,
+@@ -174,18 +178,27 @@ pub const Drafter = struct {
+     pm: u64 = 0,
+     pl: u64 = 0,
+     pacc: u64 = 0,
+-    // host tables
+-    h_ids: [MAX_M]u32 = undefined,
+-    h_bpos: [MAX_M]i64 = undefined,
+-    h_rings: [MAX_S]u64 = undefined,
+-    h_starts: [MAX_S]i64 = undefined,
+-    h_froms: [MAX_S]i64 = undefined,
++    // host tables (pinned block staging + async readback, plus ingest arrays)
++    h_ids: []u32 = &.{},
++    h_bpos: []i64 = &.{},
++    h_rings: []u64 = &.{},
++    h_starts: []i64 = &.{},
++    h_froms: []i64 = &.{},
+     h_cpos: []i64 = &.{},
+     h_crings: []u64 = &.{},
+     cand: []i32 = &.{},
+     gh: []f32 = &.{},
++    pin_host: ?cuda.HostBuffer = null,
++    block_graphs: [MAX_S]?cuda.graph.Exec = @splat(null),
++    graph_captures: u64 = 0,
++    graph_replays: u64 = 0,
++    graph_off: bool = false,
+ 
+     pub fn deinit(dr: *Drafter) void {
++        for (&dr.block_graphs) |*bg| if (bg.*) |*ex| {
++            ex.deinit();
++            bg.* = null;
++        };
+         for (dr.slots.items) |*s| if (s.ring) |*r| r.free();
+         dr.slots.deinit(dr.gpa);
+         dr.scratch.free();
+@@ -196,8 +209,13 @@ pub const Drafter = struct {
+         gpa.free(dr.succ);
+         gpa.free(dr.h_cpos);
+         gpa.free(dr.h_crings);
+-        gpa.free(dr.cand);
+-        gpa.free(dr.gh);
++        if (dr.pin_host) |*hb| {
++            hb.free();
++            dr.pin_host = null;
++        } else {
++            gpa.free(dr.cand);
++            gpa.free(dr.gh);
++        }
+         gpa.destroy(dr);
+     }
+ 
+@@ -311,10 +329,11 @@ pub const Drafter = struct {
+         try block.upload(e, dr.starts, std.mem.sliceAsBytes(dr.h_starts[0..S]));
+         try block.upload(e, dr.froms, std.mem.sliceAsBytes(dr.h_froms[0..S]));
+         tm = try dr.mark(e, .{ tm, 1 });
+-        try block.pass(dr, e, glue, S);
++        try block.runPass(dr, e, glue, S);
+         tm = try dr.mark(e, .{ tm, 2 });
+-        try block.download(e, std.mem.sliceAsBytes(dr.cand[0 .. M * CW]), dr.tk);
+-        try block.download(e, std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]), dr.g);
++        try block.downloadAsync(e, std.mem.sliceAsBytes(dr.cand[0 .. M * CW]), dr.tk);
++        try block.downloadAsync(e, std.mem.sliceAsBytes(dr.gh[0 .. M * RANK]), dr.g);
++        try e.stream.synchronize();
+         for (active[0..S], 0..) |q, i| select.select(dr, i, M, q);
+         if (dr.log > dr.calls) {
+             for (active[0..S]) |q| {
+@@ -325,7 +344,7 @@ pub const Drafter = struct {
+         dr.calls += 1;
+         if (dr.prof != null and dr.calls % 64 == 0) {
+             const k: f64 = 64;
+-            std.log.info("dflash2 ms a round: ingest {d:.2} tables {d:.2} block {d:.2} select {d:.2}", .{ dr.phase_ms[0] / k, dr.phase_ms[1] / k, dr.phase_ms[2] / k, dr.phase_ms[3] / k });
++            std.log.info("dflash2 ms a round: ingest {d:.2} tables {d:.2} block {d:.2} select {d:.2} | graphs {d} cap {d} rep", .{ dr.phase_ms[0] / k, dr.phase_ms[1] / k, dr.phase_ms[2] / k, dr.phase_ms[3] / k, dr.graph_captures, dr.graph_replays });
+             dr.phase_ms = @splat(0);
+         }
+     }
+diff --git a/zig/src/families/flashnext/cuda_dflash_block.zig b/zig/src/families/flashnext/cuda_dflash_block.zig
+index 52b898ad0..b9f01dbec 100644
+--- a/zig/src/families/flashnext/cuda_dflash_block.zig
++++ b/zig/src/families/flashnext/cuda_dflash_block.zig
+@@ -49,6 +49,11 @@ pub fn download(e: anytype, dst: []u8, src: u64) !void {
+     try cuda.memory.download(e.driver, src, dst);
+ }
+ 
++pub fn downloadAsync(e: anytype, dst: []u8, src: u64) !void {
++    if (dst.len == 0) return;
++    try e.driver.check(e.driver.api.cuMemcpyDtoHAsync_v2(dst.ptr, src, dst.len, e.stream.handle), "cuMemcpyDtoHAsync");
++}
++
+ /// Ingest `N` context tap rows through fc, hidden_norm, and each drafter layer's KV into per-stream rings.
+ pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
+     try lin(dr, e, dr.cin, dr.fc, dr.c1, N, .bf16);
+@@ -67,6 +72,38 @@ pub fn ingestPass(dr: *Drafter, e: anytype, N: usize) !void {
+     }
+ }
+ 
++fn fallbackEager(dr: *Drafter, e: anytype, glue: anytype, S: usize, err: anyerror) !void {
++    std.log.warn("flashnext: DFlash2 graph off for session ({s}), running eager", .{@errorName(err)});
++    dr.graph_off = true;
++    return pass(dr, e, glue, S);
++}
++
++/// Capture (once per `S`) and replay the 5-layer DFlash2 block pass as a CUDA graph when enabled.
++pub fn runPass(dr: *Drafter, e: anytype, glue: anytype, S: usize) !void {
++    if (!df.graphEnabled() or dr.graph_off or S == 0 or S > df.MAX_S) return pass(dr, e, glue, S);
++    if (dr.block_graphs[S - 1]) |ex| {
++        dr.graph_replays += 1;
++        return ex.launchOn(e.stream.*);
++    }
++    cuda.graph.beginCapture(e.stream.*, .thread_local) catch |err| return fallbackEager(dr, e, glue, S, err);
++    pass(dr, e, glue, S) catch |err| {
++        if (cuda.graph.endCapture(e.stream.*)) |g| {
++            var discarded = g;
++            discarded.deinit();
++        } else |_| {}
++        return fallbackEager(dr, e, glue, S, err);
++    };
++    var graph = cuda.graph.endCapture(e.stream.*) catch |err| return fallbackEager(dr, e, glue, S, err);
++    defer graph.deinit();
++    var exec = graph.instantiate() catch |err| return fallbackEager(dr, e, glue, S, err);
++    errdefer exec.deinit();
++    exec.upload(e.stream.*) catch |err| return fallbackEager(dr, e, glue, S, err);
++    dr.block_graphs[S - 1] = exec;
++    dr.graph_captures += 1;
++    std.log.info("flashnext: DFlash2 CUDA graph captured for S={d} (captures={d})", .{ S, dr.graph_captures });
++    return exec.launchOn(e.stream.*);
++}
++
+ /// Run the 5-layer DFlash2 block forward over `S` streams (`M = S * 8` rows), project head + top-16 + selector projection.
+ pub fn pass(dr: *Drafter, e: anytype, glue: anytype, S: usize) !void {
+     const M = S * BLOCK;
+diff --git a/zig/src/families/flashnext/cuda_dflash_load.zig b/zig/src/families/flashnext/cuda_dflash_load.zig
+index b5a299111..dac9cb94f 100644
+--- a/zig/src/families/flashnext/cuda_dflash_load.zig
++++ b/zig/src/families/flashnext/cuda_dflash_load.zig
+@@ -374,10 +374,31 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, bit
+     errdefer gpa.free(dr.h_cpos);
+     dr.h_crings = try gpa.alloc(u64, df.MAX_CTX);
+     errdefer gpa.free(dr.h_crings);
+-    dr.cand = try gpa.alloc(i32, df.MAX_M * df.CW);
+-    errdefer gpa.free(dr.cand);
+-    dr.gh = try gpa.alloc(f32, df.MAX_M * df.RANK);
+-    errdefer gpa.free(dr.gh);
++
++    var pb: usize = 0;
++    const off_h_ids = S.add(&pb, df.MAX_M * @sizeOf(u32));
++    const off_h_bpos = S.add(&pb, df.MAX_M * @sizeOf(i64));
++    const off_h_rings = S.add(&pb, df.MAX_S * @sizeOf(u64));
++    const off_h_starts = S.add(&pb, df.MAX_S * @sizeOf(i64));
++    const off_h_froms = S.add(&pb, df.MAX_S * @sizeOf(i64));
++    const off_h_cand = S.add(&pb, df.MAX_M * df.CW * @sizeOf(i32));
++    const off_h_gh = S.add(&pb, df.MAX_M * df.RANK * @sizeOf(f32));
++    var hb = try cuda.HostBuffer.alloc(d, pb);
++    errdefer hb.free();
++    dr.pin_host = hb;
++    const hbSlice = struct {
++        fn of(buf: []u8, off: usize, comptime T: type, count: usize) []T {
++            const raw: [*]align(16) u8 = @ptrCast(@alignCast(buf.ptr + off));
++            return std.mem.bytesAsSlice(T, raw[0 .. count * @sizeOf(T)]);
++        }
++    }.of;
++    dr.h_ids = hbSlice(hb.bytes, off_h_ids, u32, df.MAX_M);
++    dr.h_bpos = hbSlice(hb.bytes, off_h_bpos, i64, df.MAX_M);
++    dr.h_rings = hbSlice(hb.bytes, off_h_rings, u64, df.MAX_S);
++    dr.h_starts = hbSlice(hb.bytes, off_h_starts, i64, df.MAX_S);
++    dr.h_froms = hbSlice(hb.bytes, off_h_froms, i64, df.MAX_S);
++    dr.cand = hbSlice(hb.bytes, off_h_cand, i32, df.MAX_M * df.CW);
++    dr.gh = hbSlice(hb.bytes, off_h_gh, f32, df.MAX_M * df.RANK);
+ 
+     try e.stream.synchronize();
+     std.log.info("flashnext: DFlash2 drafter loaded (BF16, tap={s}, 5 layers, mask={d}, context=1M)", .{ @tagName(dr.tap_mode), df.MASK });
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 20e07649c..b186a5028 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -304,6 +304,7 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_FLASHNEXT_DFLASH2_TAP", .scope = .flashnext, .kind = .word, .words = &.{ "mean", "s0", "sum" }, .forms = "mean, s0 or sum (4-stream HyperConnections tap reduction for DFlash2; default mean)" },
+     .{ .name = "TF_FLASHNEXT_DFLASH2_LOG", .scope = .flashnext, .kind = .u64, .forms = "a whole unsigned 64-bit round count (0 logs no drafts)" },
+     .{ .name = "TF_FLASHNEXT_DFLASH2_PROF", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
++    .{ .name = "TF_FLASHNEXT_DFLASH_GRAPH", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+     .{ .name = "TF_FLASHNEXT_DRAFT_CONFIDENCE", .scope = .flashnext, .kind = .real, .max = 1, .forms = "a finite chain-chance cut from 0 to 1 (default 0.7)" },
+     .{ .name = "TF_FLASHNEXT_DRAFT_NOISE", .scope = .flashnext, .kind = .real, .forms = "a finite weight of at least 0 for the target's keyed draw in a sampled stream's DFlash2 pick (default 0, off)" },
+     .{ .name = "TF_FLASHNEXT_DRAFT_EDGE", .scope = .flashnext, .kind = .signed_real, .forms = "a finite weight for the codebook term in DFlash2's selector score (default 1)" },
+-- 
+2.43.0
+

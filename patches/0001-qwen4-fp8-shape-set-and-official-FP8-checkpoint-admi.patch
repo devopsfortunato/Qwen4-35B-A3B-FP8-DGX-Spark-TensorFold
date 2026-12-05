@@ -1,0 +1,1588 @@
+From 64d6327c37d46bd98e4908429fdf11dfefd3714a Mon Sep 17 00:00:00 2001
+From: Alfonso fortunato <alfofed@gmail.com>
+Date: Fri, 4 Dec 2026 09:22:00 +0100
+Subject: [PATCH 01/11] qwen4-fp8: shape set and official FP8 checkpoint
+ admission
+
+---
+ zig/kernels/cuda/flashnext_batch.cu           | 30 ++++----
+ zig/kernels/cuda/flashnext_gdn.cu             |  2 +-
+ zig/kernels/cuda/flashnext_gdn_fused.cuh      | 16 ++--
+ zig/kernels/cuda/flashnext_gdn_tpr.cuh        |  4 +-
+ zig/kernels/cuda/flashnext_hc.cu              |  8 +-
+ zig/kernels/cuda/flashnext_hcn.cu             |  2 +-
+ zig/src/families/flashnext/cuda_attn.zig      |  8 +-
+ zig/src/families/flashnext/cuda_batch_hc.zig  |  2 +-
+ .../families/flashnext/cuda_batch_state.zig   |  2 +-
+ zig/src/families/flashnext/cuda_config.zig    | 73 +++++++++++++++----
+ .../families/flashnext/cuda_dense_split.zig   | 32 ++++----
+ .../flashnext/cuda_fp8_experts_load_test.zig  | 48 ++++++------
+ zig/src/families/flashnext/cuda_gdn.zig       | 20 ++---
+ zig/src/families/flashnext/cuda_heads.zig     | 18 ++---
+ zig/src/families/flashnext/cuda_lanes.zig     |  2 +-
+ .../families/flashnext/cuda_lanes_load.zig    |  2 +-
+ .../families/flashnext/cuda_mixed_experts.zig |  2 +-
+ zig/src/families/flashnext/cuda_moe.zig       |  8 +-
+ zig/src/families/flashnext/cuda_mtp.zig       |  2 +-
+ zig/src/families/flashnext/cuda_mtp_bytes.zig | 46 ++++++------
+ zig/src/families/flashnext/cuda_mtp_draft.zig | 24 +++---
+ .../flashnext/cuda_ple_gather_lanes.zig       |  2 +-
+ .../flashnext/cuda_projection_load_test.zig   | 55 +++++++-------
+ zig/src/families/flashnext/cuda_prompt_wt.zig | 24 +++---
+ .../families/flashnext/cuda_rank_memory.zig   | 24 +++---
+ .../flashnext/cuda_round_graph_test.zig       |  2 +-
+ zig/src/families/flashnext/cuda_seq_bytes.zig | 24 +++---
+ .../cuda_sequence_completion_test.zig         |  4 +-
+ zig/src/families/flashnext/cuda_snap.zig      | 20 ++---
+ .../flashnext/cuda_split_lane_test.zig        |  2 +-
+ .../families/flashnext/cuda_tile_kernels.zig  |  2 +-
+ zig/src/families/flashnext/cuda_tiles.zig     |  2 +-
+ zig/src/families/flashnext/cuda_widths.zig    | 44 +++++------
+ zig/src/families/flashnext/hybrid_sources.zig |  2 +-
+ zig/src/native/disk_identity.zig              |  2 +-
+ zig/src/server/hf_text.zig                    | 16 ++--
+ zig/src/server/hf_text_files.zig              | 26 ++++++-
+ zig/src/server/witness_parts.zig              |  2 +-
+ .../cuda/contract_flashnext_glue_test.zig     |  6 +-
+ zig/tests/cuda/contract_fn_pages_media.zig    |  2 +-
+ 40 files changed, 338 insertions(+), 274 deletions(-)
+
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index c52f18334..db7bde75c 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -46,7 +46,7 @@ template <int NK, int NV> struct G {
+ };
+ 
+ // The whole layer's heads, for the pending-row kernels that have no _h8 twin (a template's own NK, NV hide these).
+-constexpr int NK = 16, NV = 48;
++constexpr int NK = 16, NV = 32;
+ 
+ static __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+ 
+@@ -59,7 +59,7 @@ using tf_common::softplusf_;
+ template <int NK, int NV>
+ static __device__ __forceinline__ float conv_act(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs,
+                                                  const __nv_bfloat16* __restrict__ cw, int r, int c) {
+-    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
++    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
+     float acc = 0.0f;
+ #pragma unroll
+     for (int tap = 0; tap < TAPS; ++tap) {
+@@ -86,13 +86,13 @@ static __device__ __forceinline__ void gdn_front(
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, const unsigned* __restrict__ ctl, int log_rows) {
+     using namespace fn_gdn;
+-    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
++    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
+     const int r = blockIdx.x, u = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+     const int kr = LOG ? (int)(((*ctl & 0xffffu) + (*ctl >> 16) + (unsigned)r) % (unsigned)log_rows) : r;
+     if (u < NK) {
+         __shared__ float x[2][DK];
+         const int hk = u;
+-        x[t / DK][t % DK] = conv_act<NK, NV>(P, cs, cw, r, t < DK ? hk * DK + t : NK * DK + hk * DK + (t - DK));
++        x[t / DK][t % DK] = conv_act<16, 32>(P, cs, cw, r, t < DK ? hk * DK + t : NK * DK + hk * DK + (t - DK));
+         __syncthreads();
+         if (warp < 2) {
+             float v4[4], ss = 0.0f;
+@@ -110,7 +110,7 @@ static __device__ __forceinline__ void gdn_front(
+         }
+     } else {
+         const int hv = u - NK;
+-        if (t < DV) v[(size_t)kr * NV * DV + hv * DV + t] = conv_act<NK, NV>(P, cs, cw, r, 2 * NK * DK + hv * DV + t);
++        if (t < DV) v[(size_t)kr * NV * DV + hv * DV + t] = conv_act<16, 32>(P, cs, cw, r, 2 * NK * DK + hv * DV + t);
+         else if (t == DV) {
+             const float b = __bfloat162float(P[(size_t)r * PW + C + NV * DV + hv]);
+             const float a = __bfloat162float(P[(size_t)r * PW + C + NV * DV + NV + hv]);
+@@ -124,7 +124,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+-    gdn_front<16, 48, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
++    gdn_front<16, 32, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+ }
+ 
+ // fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
+@@ -134,7 +134,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_log(
+         float* __restrict__ log, const unsigned* __restrict__ ctl, int log_rows) {
+     using namespace fn_gdn;
+     float* vl = log + (size_t)log_rows * NK * DK;
+-    gdn_front<NK, NV, true>(P, cs, cw, a_log, dt_bias, qn, log, vl, vl + (size_t)log_rows * NV * DV, ctl, log_rows);
++    gdn_front<16, 32, true>(P, cs, cw, a_log, dt_bias, qn, log, vl, vl + (size_t)log_rows * NV * DV, ctl, log_rows);
+ }
+ 
+ // fn_gdn_front on one rank's 8 key and 24 value heads (a projection row 8,240 wide, 5,120 conv channels).
+@@ -142,7 +142,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front_h8(
+         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
+         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
+         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
+-    gdn_front<8, 24, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
++    gdn_front<8, 16, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+ }
+ 
+ // The chain through the chunk from state_in to state_out (in place, or apart for a rollback): a warp 4 state rows.
+@@ -216,13 +216,13 @@ static __device__ __forceinline__ void gdn_rows(
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<16, 48>(qn, kn, v, gb, state, state, rows, ys_out);
++    gdn_rows<16, 32>(qn, kn, v, gb, state, state, rows, ys_out);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<16, 48>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    gdn_rows<16, 32>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+ 
+ // A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows' sums
+@@ -326,13 +326,13 @@ extern "C" __global__ void fn_late_roll(const fn_roll::Jobs t, int keep) {
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_h8(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<8, 24>(qn, kn, v, gb, state, state, rows, ys_out);
++    gdn_rows<8, 16>(qn, kn, v, gb, state, state, rows, ys_out);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to_h8(
+         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
+         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
+-    gdn_rows<8, 24>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    gdn_rows<8, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+ 
+ template <int NK, int NV>
+@@ -340,7 +340,7 @@ static __device__ __forceinline__ void gdn_norm(
+         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+     using namespace fn_gdn;
+-    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
++    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
+     const int r = blockIdx.x, hv = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+     __shared__ float ys[DV];
+     __shared__ float rinv;
+@@ -368,14 +368,14 @@ static __device__ __forceinline__ void gdn_norm(
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm(
+         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+-    gdn_norm<16, 48>(ys_in, P, norm_w, eps, out, xs);
++    gdn_norm<16, 32>(ys_in, P, norm_w, eps, out, xs);
+ }
+ 
+ // fn_gdn_norm on one rank's 24 value heads (z read from its 8,240-wide projection rows).
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_h8(
+         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
+         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
+-    gdn_norm<8, 24>(ys_in, P, norm_w, eps, out, xs);
++    gdn_norm<8, 16>(ys_in, P, norm_w, eps, out, xs);
+ }
+ 
+ // ---- sparse attention (QSA): each row's blocks ----------------------------------------------------------------------
+diff --git a/zig/kernels/cuda/flashnext_gdn.cu b/zig/kernels/cuda/flashnext_gdn.cu
+index 040d708cb..885d9ff8e 100644
+--- a/zig/kernels/cuda/flashnext_gdn.cu
++++ b/zig/kernels/cuda/flashnext_gdn.cu
+@@ -5,7 +5,7 @@
+ #include "common/reduce.cuh"
+ #include "common/act.cuh"
+ 
+-constexpr int NK = 16, NV = 48, DK = 128, DV = 128, TAPS = 4;
++constexpr int NK = 16, NV = 32, DK = 128, DV = 128, TAPS = 4;
+ 
+ static __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+ 
+diff --git a/zig/kernels/cuda/flashnext_gdn_fused.cuh b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+index 97443c362..b0f9f3860 100644
+--- a/zig/kernels/cuda/flashnext_gdn_fused.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_fused.cuh
+@@ -21,7 +21,7 @@ struct Rows {
+ template <int NK, int NV>
+ __device__ __forceinline__ void load_rows(const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, int r0,
+                                           int n, const int (&ch)[3], int hv, int p, Rows& in) {
+-    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
++    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
+ #pragma unroll
+     for (int c3 = 0; c3 < 3; ++c3)
+ #pragma unroll
+@@ -81,7 +81,7 @@ template <int NK, int NV>
+ __device__ __forceinline__ void norm_rows(const float (*ys)[DV], const __nv_bfloat16* __restrict__ P,
+                                           const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
+                                           float* __restrict__ xs, int r0, int n, int hv, float* rinv) {
+-    constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
++    constexpr int C = G<16, 32>::C, PW = G<16, 32>::PW;
+     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+     cbar();  // every readout of the batch is in ys
+     for (int j = warp; j < n; j += CH / 32) {
+@@ -142,10 +142,10 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
+     auto fill = [&](int bi) {
+         const int r0 = bi * STEPS, n = min(STEPS, rows - r0);
+         Rows in;
+-        load_rows<NK, NV>(P, cs, r0, n, ch, hv, p, in);
++        load_rows<16, 32>(P, cs, r0, n, ch, hv, p, in);
+         front_rows(in, w, nea, dtb, n, p, stage + (bi & 1) * STAGE, xb);
+     };
+-    // the chain's registers (gdn_tpr::chain<NK, NV, 2, 16>'s)
++    // the chain's registers (gdn_tpr::chain<16, 32, 2, 16>'s)
+     constexpr int L = 32 / TPR;
+     const int row = threadIdx.x / TPR, t = threadIdx.x % TPR;
+     const size_t sbase = (size_t)hv * DV * DK + (size_t)row * DK;
+@@ -221,7 +221,7 @@ __device__ __forceinline__ void run(const __nv_bfloat16* __restrict__ P, const _
+                     if (ys_out) ys_out[((size_t)(r0 + rr) * NV + hv) * DV + row] = o;
+                 }
+             }
+-            norm_rows<NK, NV>(ysb[bi & 1], P, norm_w, eps, out, xs, r0, n, hv, rinv);  // on the chain: it would wait at the barrier
++            norm_rows<16, 32>(ysb[bi & 1], P, norm_w, eps, out, xs, r0, n, hv, rinv);  // on the chain: it would wait at the barrier
+         }
+         __syncthreads();
+     }
+@@ -241,9 +241,9 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused(
+         float* __restrict__ ys_out, int cut0, float* cut0_state, int cut1, float* cut1_state) {
+     // a pass without a mark inside (nearly all) runs the chain without the per-row check
+     if (cut0 == 0 && cut1 == 0)
+-        gdn_fused::run<16, 48, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
++        gdn_fused::run<16, 32, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+     else
+-        gdn_fused::run<16, 48, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, cut0, cut0_state, cut1, cut1_state);
++        gdn_fused::run<16, 32, true>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, cut0, cut0_state, cut1, cut1_state);
+ }
+ 
+ // fn_gdn_fused on one rank's 8 key and 24 value heads (8,240-wide projection rows, a 5,120-channel conv window).
+@@ -253,5 +253,5 @@ extern "C" __global__ void __launch_bounds__(gdn_fused::THREADS) fn_gdn_fused_h8
+         const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
+         float* __restrict__ ys_out) {
+     // the marks run with whole heads only: a rank's half set never cuts
+-    gdn_fused::run<8, 24, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
++    gdn_fused::run<8, 16, false>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out, 0, nullptr, 0, nullptr);
+ }
+diff --git a/zig/kernels/cuda/flashnext_gdn_tpr.cuh b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+index 777d85678..8905db1f4 100644
+--- a/zig/kernels/cuda/flashnext_gdn_tpr.cuh
++++ b/zig/kernels/cuda/flashnext_gdn_tpr.cuh
+@@ -118,12 +118,12 @@ __device__ __forceinline__ void chain(const float* __restrict__ qn, const float*
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr(const float* qn, const float* kn, const float* v,
+                                                                  const float* gb, const float* state_in, float* state_out,
+                                                                  int rows, float* ys_out) {
+-    gdn_tpr::chain<16, 48, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    gdn_tpr::chain<16, 32, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+ 
+ // fn_gdn_chain_tpr on one rank's 8 key and 24 value heads.
+ extern "C" __global__ void __launch_bounds__(256) fn_gdn_chain_tpr_h8(const float* qn, const float* kn, const float* v,
+                                                                     const float* gb, const float* state_in,
+                                                                     float* state_out, int rows, float* ys_out) {
+-    gdn_tpr::chain<8, 24, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
++    gdn_tpr::chain<8, 16, 2, 16>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+ }
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 928e6fdc4..0986845de 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -177,19 +177,19 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+         }
+ }
+ 
+-// Flash Next's shape: 2560 columns (10 slices), 4 streams.
++// Flash Next's shape: 2048 columns (8 slices), 4 streams.
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm0(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps) {
+-    hc_writeback_norm<0, 10, 4>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1);
++    hc_writeback_norm<0, 8, 4>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_moe(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
+     const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS) {
+-    hc_writeback_norm<2, 10, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
++    hc_writeback_norm<2, 8, 4>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) fn_hc_writeback_norm_slices(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+     const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD) {
+-    hc_writeback_norm<4, 10, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
++    hc_writeback_norm<4, 8, 4>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD);
+ }
+ 
+ // qmm._qmm_hcdown, block (16 rows, 64 columns, K slice): the slice's normed rows times the down rows, fp32 to PART.
+diff --git a/zig/kernels/cuda/flashnext_hcn.cu b/zig/kernels/cuda/flashnext_hcn.cu
+index 70c2be9a0..8ed943bc7 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cu
++++ b/zig/kernels/cuda/flashnext_hcn.cu
+@@ -17,5 +17,5 @@ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3(const __nv_bfloat16
+                                                              const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                                              const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+                                                              float* __restrict__ XSM, int M, int D, int NC, float eps) {
+-    hcn::upmix_body<3, 5>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
++    hcn::upmix_body<3, 4>(ACT, W, H, PSS, SCALE, MIXED, XSM, M, D, NC, eps);
+ }
+diff --git a/zig/src/families/flashnext/cuda_attn.zig b/zig/src/families/flashnext/cuda_attn.zig
+index 4fd0f2a29..c2f7739cf 100644
+--- a/zig/src/families/flashnext/cuda_attn.zig
++++ b/zig/src/families/flashnext/cuda_attn.zig
+@@ -6,8 +6,8 @@ const core = @import("core");
+ const hc = @import("cuda_hc.zig");
+ const qmm = @import("cuda_qmm.zig");
+ 
+-const dims: usize = 2560;
+-const q_heads: usize = 24;
++const dims: usize = 2048;
++const q_heads: usize = 16;
+ const kv_heads: usize = 2;
+ const head_dim: usize = 256;
+ const index_heads: usize = 4;
+@@ -18,7 +18,7 @@ const attn_scale: f32 = 0.0625;
+ const proj_n: usize = q_heads * 2 * head_dim + 2 * kv_heads * head_dim + (index_heads + 1) * index_dim;
+ const out_k: usize = q_heads * head_dim;
+ const nch: usize = 3;
+-const prefix = "language_model.model.layers.47.self_attn.";
++const prefix = "language_model.model.layers.39.self_attn.";
+ 
+ const Gap = struct { off: usize, steps: u32, at: usize };
+ 
+@@ -202,7 +202,7 @@ pub fn decode(comptime Tri: type, gpa: std.mem.Allocator, driver: *cuda.Driver,
+     const kn = file.get(prefix ++ "k_norm.weight") orelse return error.MissingTensor;
+     const iqn = file.get(prefix ++ "indexer.q_layernorm.weight") orelse return error.MissingTensor;
+     if (!qn.is(.bf16, &.{head_dim}) or !kn.is(.bf16, &.{head_dim}) or !iqn.is(.bf16, &.{index_dim})) return error.UnexpectedTensor;
+-    if (proj_n != 13952) return error.UnexpectedTensor;
++    if (proj_n != 9856) return error.UnexpectedTensor;
+ 
+     const stacked = try stitch(gpa, &parts);
+     defer gpa.free(stacked.words);
+diff --git a/zig/src/families/flashnext/cuda_batch_hc.zig b/zig/src/families/flashnext/cuda_batch_hc.zig
+index 4d81fadae..d378688e4 100644
+--- a/zig/src/families/flashnext/cuda_batch_hc.zig
++++ b/zig/src/families/flashnext/cuda_batch_hc.zig
+@@ -19,7 +19,7 @@ pub fn on() bool {
+ 
+ /// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, 64 rows or more, unfused.
+ pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
+-    return n >= 64 and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
++    return n >= 64 and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and dims == 2048 and
+         streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 67ad1d8ed..825d5de63 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -41,7 +41,7 @@ const Layer = load.Layer;
+ 
+ /// Normed-stream partial sums a row: D / 256 blocks of each stream.
+ pub const pss_n = (dims / 256) * streams;
+-/// The widest projection row: the DeltaNet's q|k|v|z|b|a (attention's q|k|v|indexer is 13952).
++/// The widest projection row: the DeltaNet's q|k|v|z|b|a (12352; attention's q|k|v|indexer is 9856).
+ pub const proj_row = @max(gdn.proj_width, proj_n);
+ /// Attention rows a _chunks launch takes (its scratch: rows x nch x heads x dim fp32).
+ pub const att_rows: usize = 256;
+diff --git a/zig/src/families/flashnext/cuda_config.zig b/zig/src/families/flashnext/cuda_config.zig
+index 4b5a3aff9..07b4ca64f 100644
+--- a/zig/src/families/flashnext/cuda_config.zig
++++ b/zig/src/families/flashnext/cuda_config.zig
+@@ -118,7 +118,19 @@ fn geometry(text: std.json.ObjectMap) ?[]const u8 {
+     return semantics(text);
+ }
+ 
+-pub const Mode = enum { affine, modelopt, tfq3 };
++pub const Mode = enum { affine, modelopt, tfq3, fp8 };
++
++fn fp8Mismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]const u8 {
++    if (!holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "fp8" })) return "quantization_config.quant_method";
++    if (given(quant, "activation_scheme")) |v| if (!holds(v, .{ .word = "dynamic" })) return "quantization_config.activation_scheme";
++    const block = given(quant, "weight_block_size") orelse return "quantization_config.weight_block_size";
++    if (block != .array or block.array.items.len != 2 or !holds(block.array.items[0], .{ .int = 128 }) or !holds(block.array.items[1], .{ .int = 128 }))
++        return "quantization_config.weight_block_size";
++    if (given(quant, "weight_per_tensor")) |v| if (!holds(v, .{ .flag = false })) return "quantization_config.weight_per_tensor";
++    if (given(quant, "act_per_tensor")) |v| if (!holds(v, .{ .flag = false })) return "quantization_config.act_per_tensor";
++    if (given(quant, "kv_cache_quant_algo") != null) return "quantization_config.kv_cache_quant_algo";
++    return geometry(text);
++}
+ 
+ fn tfq3Mismatch(text: std.json.ObjectMap, quant: ?std.json.ObjectMap) ?[]const u8 {
+     if (quant) |q| {
+@@ -234,11 +246,14 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Checked {
+     const text = textOf(root);
+     const quant = if (root.get("quantization")) |v| (if (v == .object) v.object else null) else null;
+     const is_tfq3 = @import("cuda_tfq3.zig").isTfq3(gpa, io, dir);
+-    const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else .modelopt;
++    const quant_cfg = object(root, "quantization_config");
++    const is_fp8 = if (quant_cfg) |q| if (q.get("quant_method")) |m| holds(m, .{ .word = "fp8" }) else false else false;
++    const selected: Mode = if (is_tfq3) .tfq3 else if (quant != null) .affine else if (is_fp8) .fp8 else .modelopt;
+     var field = switch (selected) {
+         .tfq3 => tfq3Mismatch(text, quant),
+         .affine => mismatch(text, quant),
+-        .modelopt => if (object(root, "quantization_config")) |q| modeloptMismatch(text, q) else "quantization",
++        .fp8 => fp8Mismatch(text, quant_cfg.?),
++        .modelopt => if (quant_cfg) |q| modeloptMismatch(text, q) else "quantization",
+     };
+     if (field == null) if (given(root, "tie_word_embeddings")) |v| if (!holds(v, .{ .flag = false })) {
+         field = "tie_word_embeddings";
+@@ -325,7 +340,7 @@ test "the served shapes pass and a 6-bit checkpoint or another width is named" {
+     try std.testing.expectEqualStrings("quantization", mismatch(text, null).?);
+ }
+ 
+-test "a top-5 config with a 1280-wide shared expert selects that shape, and the MLX path refuses it by name" {
++test "a top-5 config with a 1024-wide shared expert selects that shape, and the MLX path refuses it by name" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+     const gpa = arena.allocator();
+@@ -337,16 +352,16 @@ test "a top-5 config with a 1280-wide shared expert selects that shape, and the
+     try served(gpa, &text, &rope_params, &mtp, &kinds, &ple);
+     try std.testing.expectEqual(widths.default, widthsOf(text).widths);
+     try text.put(gpa, "num_experts_per_tok", .{ .integer = 5 });
+-    try text.put(gpa, "shared_expert_intermediate_size", .{ .integer = 1280 });
++    try text.put(gpa, "shared_expert_intermediate_size", .{ .integer = 1024 });
+     try std.testing.expectEqual(@as(?[]const u8, null), geometry(text));
+-    try std.testing.expectEqual(widths.Widths{ .top_k = 5, .shared = 1280 }, widthsOf(text).widths);
++    try std.testing.expectEqual(widths.Widths{ .top_k = 5, .shared = 1024 }, widthsOf(text).widths);
+     var quant: std.json.ObjectMap = .empty;
+     try quant.put(gpa, "bits", .{ .integer = 4 });
+     try quant.put(gpa, "group_size", .{ .integer = 32 });
+     try std.testing.expectEqualStrings("num_experts_per_tok", mismatch(text, quant).?);
+-    try text.put(gpa, "shared_expert_intermediate_size", .{ .integer = 640 });
++    try text.put(gpa, "shared_expert_intermediate_size", .{ .integer = 512 });
+     try std.testing.expectEqualStrings("shared_expert_intermediate_size", geometry(text).?);
+-    try text.put(gpa, "num_experts_per_tok", .{ .integer = 8 });
++    try text.put(gpa, "num_experts_per_tok", .{ .integer = 7 });
+     try std.testing.expectEqualStrings("num_experts_per_tok", geometry(text).?);
+ }
+ 
+@@ -378,7 +393,7 @@ test "the standalone width read takes a taught pocket count and its selection re
+     var tmp = std.testing.tmpDir(.{});
+     defer tmp.cleanup();
+     const taught =
+-        \\{"text_config": {"num_experts_per_tok": 10, "shared_expert_intermediate_size": 704, "tensorfold_learned_neurons": 64}}
++        \\{"text_config": {"num_experts_per_tok": 8, "shared_expert_intermediate_size": 576, "tensorfold_learned_neurons": 64}}
+     ;
+     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = taught });
+     const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+@@ -386,7 +401,7 @@ test "the standalone width read takes a taught pocket count and its selection re
+     try std.testing.expectEqual(widths.default, try widthsIn(gpa, io, dir));
+     // the same fields with the signed maximum: the selection names the field rather than summing it into the width
+     const parsed = try std.json.parseFromSlice(std.json.Value, gpa,
+-        \\{"num_experts_per_tok": 10, "shared_expert_intermediate_size": 640, "tensorfold_learned_neurons": 9223372036854775807}
++        \\{"num_experts_per_tok": 8, "shared_expert_intermediate_size": 512, "tensorfold_learned_neurons": 9223372036854775807}
+     , .{});
+     defer parsed.deinit();
+     try std.testing.expectEqualStrings(learned_key, widthsOf(parsed.value.object).field);
+@@ -512,11 +527,11 @@ test "mixed precision requires every routed, shared and attention declaration an
+     try quant.put(a, "quantized_layers", .{ .object = entries });
+     try std.testing.expect(modeloptMismatch(text, quant) == null);
+     const cases = [_]struct { name: []const u8, field: []const u8, value: std.json.Value, refused: []const u8 }{
+-        .{ .name = "model.language_model.layers.47.mlp.experts", .field = "group_size", .value = .{ .integer = 32 }, .refused = "quantization_config.routed_experts" },
++        .{ .name = "model.language_model.layers.39.mlp.experts", .field = "group_size", .value = .{ .integer = 32 }, .refused = "quantization_config.routed_experts" },
+         .{ .name = "model.language_model.layers.0.mlp.experts", .field = "weight_scale_encoding", .value = .{ .string = "other" }, .refused = "quantization_config.weight_scale_encoding" },
+         .{ .name = "model.language_model.layers.17.mlp.shared_expert.down_proj", .field = "quant_algo", .value = .{ .string = "NVFP4" }, .refused = "quantization_config.shared_expert" },
+         .{ .name = "model.language_model.layers.0.linear_attn.in_proj_b", .field = "group_size", .value = .{ .integer = 16 }, .refused = "quantization_config.attention_projection" },
+-        .{ .name = "model.language_model.layers.47.self_attn.indexer.index_qk_proj", .field = "quant_algo", .value = .{ .string = "FP8" }, .refused = "quantization_config.attention_projection" },
++        .{ .name = "model.language_model.layers.39.self_attn.indexer.index_qk_proj", .field = "quant_algo", .value = .{ .string = "FP8" }, .refused = "quantization_config.attention_projection" },
+     };
+     for (cases) |c| {
+         const entry = entries.getPtr(c.name).?;
+@@ -530,14 +545,14 @@ test "mixed precision requires every routed, shared and attention declaration an
+     try quant.put(a, "kv_cache_quant_algo", .null);
+     try std.testing.expect(modeloptMismatch(text, quant) == null);
+     // a projection loaded alone may be BF16 (unlisted); a stitched group may not mix MXFP8 and BF16 parts
+-    _ = entries.swapRemove("model.language_model.layers.47.self_attn.o_proj");
++    _ = entries.swapRemove("model.language_model.layers.39.self_attn.o_proj");
+     _ = entries.swapRemove("model.language_model.layers.3.mlp.shared_expert.up_proj");
+     try quant.put(a, "quantized_layers", .{ .object = entries });
+     try std.testing.expect(modeloptMismatch(text, quant) == null);
+-    _ = entries.swapRemove("model.language_model.layers.47.self_attn.k_proj");
++    _ = entries.swapRemove("model.language_model.layers.39.self_attn.k_proj");
+     try quant.put(a, "quantized_layers", .{ .object = entries });
+     try std.testing.expectEqualStrings("quantization_config.attention_projection", modeloptMismatch(text, quant).?);
+-    try addMxfp8(a, &entries, 47, "self_attn", "k_proj");
++    try addMxfp8(a, &entries, 39, "self_attn", "k_proj");
+     _ = entries.swapRemove("model.language_model.layers.0.linear_attn.in_proj_a");
+     try quant.put(a, "quantized_layers", .{ .object = entries });
+     try std.testing.expectEqualStrings("quantization_config.attention_projection", modeloptMismatch(text, quant).?);
+@@ -582,6 +597,34 @@ fn addMxfp8(a: std.mem.Allocator, entries: *std.json.ObjectMap, layer: usize, pr
+     try entries.put(a, name, .{ .object = p });
+ }
+ 
++test "official Qwen4 block-FP8 layout passes and wrong block size or scheme is refused by name" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: std.json.ObjectMap = .empty;
++    var rope_params: std.json.ObjectMap = .empty;
++    var mtp: std.json.ObjectMap = .empty;
++    var kinds: std.json.Array = .init(a);
++    var ple: std.json.Array = .init(a);
++    try served(a, &text, &rope_params, &mtp, &kinds, &ple);
++    var quant: std.json.ObjectMap = .empty;
++    try quant.put(a, "quant_method", .{ .string = "fp8" });
++    try quant.put(a, "activation_scheme", .{ .string = "dynamic" });
++    try quant.put(a, "weight_per_tensor", .{ .bool = false });
++    try quant.put(a, "act_per_tensor", .{ .bool = false });
++    var block: std.json.Array = .init(a);
++    try block.appendSlice(&.{ .{ .integer = 128 }, .{ .integer = 128 } });
++    try quant.put(a, "weight_block_size", .{ .array = block });
++    try std.testing.expect(fp8Mismatch(text, quant) == null);
++    block.items[0] = .{ .integer = 64 };
++    try quant.put(a, "weight_block_size", .{ .array = block });
++    try std.testing.expectEqualStrings("quantization_config.weight_block_size", fp8Mismatch(text, quant).?);
++    block.items[0] = .{ .integer = 128 };
++    try quant.put(a, "weight_block_size", .{ .array = block });
++    try quant.put(a, "activation_scheme", .{ .string = "static" });
++    try std.testing.expectEqualStrings("quantization_config.activation_scheme", fp8Mismatch(text, quant).?);
++}
++
+ test {
+     _ = @import("cuda_widths.zig");
+ }
+diff --git a/zig/src/families/flashnext/cuda_dense_split.zig b/zig/src/families/flashnext/cuda_dense_split.zig
+index 83fab5998..8de91e8e5 100644
+--- a/zig/src/families/flashnext/cuda_dense_split.zig
++++ b/zig/src/families/flashnext/cuda_dense_split.zig
+@@ -161,36 +161,36 @@ test "every model layer's heads: whole at one rank (the MTP head's too), half ea
+ }
+ 
+ test "the head split's per-rank bytes: stitched parts as packed once, half the conv channels, half the gate values" {
+-    const k = 2560;
++    const k = 2048;
+     const bf = struct {
+         fn entry(n: usize, cols: usize) Entry {
+             return .{ .dtype = .bf16, .rank = 2, .shape = .{ n, cols, 1, 1, 1 }, .begin = 0, .end = n * cols * 2 };
+         }
+     };
+     const root = "model.language_model.layers.0.linear_attn";
+-    // 5,120 + 3,072 + 24 + 24 = 8,240 rows, padded once to 8,320: the 80 pad rows go with in_proj_qkv's 5,120
+-    try std.testing.expectEqual(@as(?u64, (5120 + 80) * k * 2), try headBytes(root ++ ".in_proj_qkv.weight", bf.entry(10240, k), 2));
+-    try std.testing.expectEqual(@as(?u64, 3072 * k * 2), try headBytes(root ++ ".in_proj_z.weight", bf.entry(6144, k), 2));
+-    try std.testing.expectEqual(@as(?u64, 24 * k * 2), try headBytes(root ++ ".in_proj_b.weight", bf.entry(48, k), 2));
+-    try std.testing.expectEqual(@as(?u64, 24 * k * 2), try headBytes(root ++ ".in_proj_a.weight", bf.entry(48, k), 2));
++    // 4,096 + 2,048 + 16 + 16 = 6,176 rows, padded once to 6,272: the 96 pad rows go with in_proj_qkv's 4,096
++    try std.testing.expectEqual(@as(?u64, (4096 + 96) * k * 2), try headBytes(root ++ ".in_proj_qkv.weight", bf.entry(8192, k), 2));
++    try std.testing.expectEqual(@as(?u64, 2048 * k * 2), try headBytes(root ++ ".in_proj_z.weight", bf.entry(4096, k), 2));
++    try std.testing.expectEqual(@as(?u64, 16 * k * 2), try headBytes(root ++ ".in_proj_b.weight", bf.entry(32, k), 2));
++    try std.testing.expectEqual(@as(?u64, 16 * k * 2), try headBytes(root ++ ".in_proj_a.weight", bf.entry(32, k), 2));
+     const attn = "model.language_model.layers.3.self_attn";
+-    // 6,144 + 256 + 256 + 640 = 7,296 rows, a multiple of 128: no pad
+-    try std.testing.expectEqual(@as(?u64, 6144 * k * 2), try headBytes(attn ++ ".q_proj.weight", bf.entry(12288, k), 2));
++    // 4,096 + 256 + 256 + 640 = 5,248 rows, a multiple of 128: no pad
++    try std.testing.expectEqual(@as(?u64, 4096 * k * 2), try headBytes(attn ++ ".q_proj.weight", bf.entry(8192, k), 2));
+     try std.testing.expectEqual(@as(?u64, 256 * k * 2), try headBytes(attn ++ ".k_proj.weight", bf.entry(512, k), 2));
+     try std.testing.expectEqual(@as(?u64, 256 * k * 2), try headBytes(attn ++ ".v_proj.weight", bf.entry(512, k), 2));
+     try std.testing.expectEqual(@as(?u64, 640 * k * 2), try headBytes(attn ++ ".indexer.index_qk_proj.weight", bf.entry(640, k), 2));
+-    const conv: Entry = .{ .dtype = .bf16, .rank = 3, .shape = .{ 10240, 1, 4, 1, 1 }, .begin = 0, .end = 10240 * 4 * 2 };
+-    try std.testing.expectEqual(@as(?u64, 5120 * 4 * 2), try headBytes(root ++ ".conv1d.weight", conv, 2));
+-    const gates: Entry = .{ .dtype = .f32, .rank = 1, .shape = .{ 48, 1, 1, 1, 1 }, .begin = 0, .end = 48 * 4 };
+-    try std.testing.expectEqual(@as(?u64, 24 * 4), try headBytes(root ++ ".A_log", gates, 2));
+-    try std.testing.expectEqual(@as(?u64, 24 * 4), try headBytes(root ++ ".dt_bias", gates, 2));
++    const conv: Entry = .{ .dtype = .bf16, .rank = 3, .shape = .{ 8192, 1, 4, 1, 1 }, .begin = 0, .end = 8192 * 4 * 2 };
++    try std.testing.expectEqual(@as(?u64, 4096 * 4 * 2), try headBytes(root ++ ".conv1d.weight", conv, 2));
++    const gates: Entry = .{ .dtype = .f32, .rank = 1, .shape = .{ 32, 1, 1, 1, 1 }, .begin = 0, .end = 32 * 4 };
++    try std.testing.expectEqual(@as(?u64, 16 * 4), try headBytes(root ++ ".A_log", gates, 2));
++    try std.testing.expectEqual(@as(?u64, 16 * 4), try headBytes(root ++ ".dt_bias", gates, 2));
+     // at one rank every share is the whole tensor
+-    try std.testing.expectEqual(@as(?u64, 10240 * 4 * 2), try headBytes(root ++ ".conv1d.weight", conv, 1));
+-    try std.testing.expectEqual(@as(?u64, 48 * 4), try headBytes(root ++ ".A_log", gates, 1));
++    try std.testing.expectEqual(@as(?u64, 8192 * 4 * 2), try headBytes(root ++ ".conv1d.weight", conv, 1));
++    try std.testing.expectEqual(@as(?u64, 32 * 4), try headBytes(root ++ ".A_log", gates, 1));
+     // whole on both ranks, or not BF16: not the head split's to price
+     for ([_][]const u8{ root ++ ".norm.weight", attn ++ ".q_norm.weight", attn ++ ".indexer.k_layernorm.weight", attn ++ ".o_proj.weight", root ++ ".out_proj.weight" }) |name|
+         try std.testing.expectEqual(@as(?u64, null), try headBytes(name, bf.entry(256, k), 2));
+-    var fp8 = bf.entry(10240, k);
++    var fp8 = bf.entry(8192, k);
+     fp8.dtype = .f8_e4m3;
+     try std.testing.expectEqual(@as(?u64, null), try headBytes(root ++ ".in_proj_qkv.weight", fp8, 2));
+     try std.testing.expectError(error.UnexpectedTensor, headBytes(root ++ ".conv1d.weight", bf.entry(64, 4), 2));
+diff --git a/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig b/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
+index de735546a..d21967892 100644
+--- a/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
++++ b/zig/src/families/flashnext/cuda_fp8_experts_load_test.zig
+@@ -269,38 +269,38 @@ test "Flash Next expert loader: FP8 MTP experts: headFp8 reads the head's first
+ test "Flash Next expert loader: FP8 MTP experts: headShared reads the head's rows and forms, and the estimate prices them" {
+     const zeros: [5120]u8 = @splat(0);
+     const cases = [_]struct { entries: []const Entry, want: mtp.Shared, cost: usize }{
+-        // no head at all: the estimate prices the width and affine form the 640 constants hold
+-        .{ .entries = &.{.{ .name = "model.language_model.embed_tokens.weight", .dtype = "U8", .shape = .{ 2, 4 }, .data = zeros[0..8] }}, .want = .{ .width = wt.moe_w }, .cost = 3_072_000 },
+-        // whole routed experts beside a 1280-wide affine shared expert: the modelopt load holds every row
++        // no head at all: the estimate prices the width and affine form the 512 constants hold
++        .{ .entries = &.{.{ .name = "model.language_model.embed_tokens.weight", .dtype = "U8", .shape = .{ 2, 4 }, .data = zeros[0..8] }}, .want = .{ .width = wt.moe_w }, .cost = 1_966_080 },
++        // whole routed experts beside a 1024-wide affine shared expert: the modelopt load holds every row
+         .{ .entries = &.{
+             .{ .name = "mtp.layers.0.mlp.experts.0.gate_proj.weight", .dtype = "U8", .shape = .{ 2, 4 }, .data = zeros[0..8] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "U8", .shape = .{ 1280, 1 }, .data = zeros[0..1280] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "U8", .shape = .{ 1280, 1 }, .data = zeros[0..1280] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "U8", .shape = .{ 2560, 1 }, .data = zeros[0..2560] },
+-        }, .want = .{ .width = 1280 }, .cost = 6_144_000 },
+-        // a taught folder's 768 rows with no whole experts beside them: the legacy path keeps its first 640
+-        .{ .entries = &.{.{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "U8", .shape = .{ 768, 1 }, .data = zeros[0..768] }}, .want = .{ .width = wt.moe_w }, .cost = 3_072_000 },
+-        // whole NVFP4 experts beside a 640-wide affine shared expert
++            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "U8", .shape = .{ 1024, 1 }, .data = zeros[0..1024] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "U8", .shape = .{ 1024, 1 }, .data = zeros[0..1024] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "U8", .shape = .{ 2048, 1 }, .data = zeros[0..2048] },
++        }, .want = .{ .width = 1024 }, .cost = 3_932_160 },
++        // a taught folder's 640 rows with no whole experts beside them: the legacy path keeps its first 512
++        .{ .entries = &.{.{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "U8", .shape = .{ 640, 1 }, .data = zeros[0..640] }}, .want = .{ .width = wt.moe_w }, .cost = 1_966_080 },
++        // whole NVFP4 experts beside a 512-wide affine shared expert
+         .{ .entries = &.{
+             .{ .name = "mtp.layers.0.mlp.experts.0.gate_proj.weight", .dtype = "U8", .shape = .{ 2, 4 }, .data = zeros[0..8] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "U8", .shape = .{ 640, 1 }, .data = zeros[0..640] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "U8", .shape = .{ 640, 1 }, .data = zeros[0..640] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "U8", .shape = .{ 2560, 1 }, .data = zeros[0..2560] },
+-        }, .want = .{ .width = 640 }, .cost = 3_072_000 },
+-        // a whole head's shared projections kept BF16: two bytes a weight over its 9,830,400 weights
++            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "U8", .shape = .{ 512, 1 }, .data = zeros[0..512] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "U8", .shape = .{ 512, 1 }, .data = zeros[0..512] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "U8", .shape = .{ 2048, 1 }, .data = zeros[0..2048] },
++        }, .want = .{ .width = 512 }, .cost = 1_966_080 },
++        // a whole head's shared projections kept BF16: two bytes a weight over its 6,291,456 weights
+         .{ .entries = &.{
+             .{ .name = "mtp.layers.0.mlp.experts.0.gate_proj.weight", .dtype = "U8", .shape = .{ 2, 4 }, .data = zeros[0..8] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "BF16", .shape = .{ 1280, 1 }, .data = zeros[0..2560] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "BF16", .shape = .{ 1280, 1 }, .data = zeros[0..2560] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "BF16", .shape = .{ 2560, 1 }, .data = zeros[0..5120] },
+-        }, .want = .{ .width = 1280, .gate = .bf16, .up = .bf16, .down = .bf16 }, .cost = 19_660_800 },
+-        // the same head MXFP8: a code and a UE8M0 scale byte a weight, 33/32 of its 9,830,400 weights
++            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "BF16", .shape = .{ 1024, 1 }, .data = zeros[0..2048] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "BF16", .shape = .{ 1024, 1 }, .data = zeros[0..2048] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "BF16", .shape = .{ 2048, 1 }, .data = zeros[0..4096] },
++        }, .want = .{ .width = 1024, .gate = .bf16, .up = .bf16, .down = .bf16 }, .cost = 12_582_912 },
++        // the same head MXFP8: a code and a UE8M0 scale byte a weight, 33/32 of its 6,291,456 weights
+         .{ .entries = &.{
+             .{ .name = "mtp.layers.0.mlp.experts.0.gate_proj.weight", .dtype = "U8", .shape = .{ 2, 4 }, .data = zeros[0..8] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "F8_E4M3", .shape = .{ 1280, 1 }, .data = zeros[0..1280] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "F8_E4M3", .shape = .{ 1280, 1 }, .data = zeros[0..1280] },
+-            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "F8_E4M3", .shape = .{ 2560, 1 }, .data = zeros[0..2560] },
+-        }, .want = .{ .width = 1280, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 }, .cost = 10_137_600 },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.gate_proj.weight", .dtype = "F8_E4M3", .shape = .{ 1024, 1 }, .data = zeros[0..1024] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.up_proj.weight", .dtype = "F8_E4M3", .shape = .{ 1024, 1 }, .data = zeros[0..1024] },
++            .{ .name = "mtp.layers.0.mlp.shared_expert.down_proj.weight", .dtype = "F8_E4M3", .shape = .{ 2048, 1 }, .data = zeros[0..2048] },
++        }, .want = .{ .width = 1024, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 }, .cost = 6_488_064 },
+     };
+     for (cases) |c| {
+         var tmp = std.testing.tmpDir(.{});
+diff --git a/zig/src/families/flashnext/cuda_gdn.zig b/zig/src/families/flashnext/cuda_gdn.zig
+index 9eb79e3ba..c676f738e 100644
+--- a/zig/src/families/flashnext/cuda_gdn.zig
++++ b/zig/src/families/flashnext/cuda_gdn.zig
+@@ -7,7 +7,7 @@ const hc = @import("cuda_hc.zig");
+ const qmm = @import("cuda_qmm.zig");
+ 
+ pub const nk: usize = 16;
+-pub const nv: usize = 48;
++pub const nv: usize = 32;
+ pub const dk: usize = 128;
+ pub const dv: usize = 128;
+ pub const taps: usize = 4;
+@@ -228,7 +228,7 @@ pub fn memory(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream
+     const out_b = try mapped.lookup(gpa, try std.fmt.bufPrint(&name, "{s}out_proj.biases", .{prefix}), .bf16);
+     if (conv.dim(0) != conv_dim or conv.dim(1) != taps or norm.dim(0) != dv) return error.UnexpectedTensor;
+     if (a_bits.dim(0) != nv or dt_bits.dim(0) != nv) return error.UnexpectedTensor;
+-    if (out_w.dim(0) != 2560 or out_w.dim(1) != value_dim / 8) return error.UnexpectedTensor;
++    if (out_w.dim(0) != 2048 or out_w.dim(1) != value_dim / 8) return error.UnexpectedTensor;
+     if (proj_bytes.len != proj_width * 2) return error.UnexpectedTensor;
+ 
+     const proj = try gpa.alloc(u16, proj_width);
+@@ -329,10 +329,10 @@ pub fn memory(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream
+     const got_xs = try gpa.alloc(f32, groups);
+     defer gpa.free(got_xs);
+     for (got_xs, 0..) |*o, i| o.* = @bitCast(std.mem.readInt(u32, xs_bytes[4 * i ..][0..4], .little));
+-    const host_proj = try gpa.alloc(u16, 2560);
++    const host_proj = try gpa.alloc(u16, 2048);
+     defer gpa.free(host_proj);
+-    try qmm.dotRow(got_u16, got_xs, out_w.bytes, out_s.bytes, out_b.bytes, 2560, value_dim, host_proj);
+-    var lane = try qmm.pack(gpa, out_w.bytes, out_s.bytes, out_b.bytes, 2560, value_dim / 8);
++    try qmm.dotRow(got_u16, got_xs, out_w.bytes, out_s.bytes, out_b.bytes, 2048, value_dim, host_proj);
++    var lane = try qmm.pack(gpa, out_w.bytes, out_s.bytes, out_b.bytes, 2048, value_dim / 8);
+     defer lane.deinit(gpa);
+     var w_b = try cuda.DeviceBuffer.fromHost(driver, lane.weight);
+     defer w_b.free();
+@@ -340,10 +340,10 @@ pub fn memory(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream
+     defer s_b.free();
+     var b_b = try cuda.DeviceBuffer.fromHost(driver, lane.biases);
+     defer b_b.free();
+-    var branch = try cuda.DeviceBuffer.alloc(driver, 2560 * 2);
++    var branch = try cuda.DeviceBuffer.alloc(driver, 2048 * 2);
+     defer branch.free();
+-    try qmm.matmul(driver, stream.*, gout.ptr, gxs.ptr, w_b.ptr, s_b.ptr, b_b.ptr, branch.ptr, 1, 2560, value_dim);
+-    const branch_bytes = try gpa.alloc(u8, 2560 * 2);
++    try qmm.matmul(driver, stream.*, gout.ptr, gxs.ptr, w_b.ptr, s_b.ptr, b_b.ptr, branch.ptr, 1, 2048, value_dim);
++    const branch_bytes = try gpa.alloc(u8, 2048 * 2);
+     defer gpa.free(branch_bytes);
+     try stream.synchronize();
+     try branch.download(0, branch_bytes);
+@@ -355,11 +355,11 @@ pub fn memory(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: *cuda.Stream
+         if (dist != 0) proj_off += 1;
+         if (dist > proj_steps) proj_steps = dist;
+     }
+-    std.debug.print("gdn out_proj n {d} off {d} max_steps {d} head {x:0>4} host {x:0>4}\n", .{ 2560, proj_off, proj_steps, std.mem.readInt(u16, branch_bytes[0..2], .little), host_proj[0] });
++    std.debug.print("gdn out_proj n {d} off {d} max_steps {d} head {x:0>4} host {x:0>4}\n", .{ 2048, proj_off, proj_steps, std.mem.readInt(u16, branch_bytes[0..2], .little), host_proj[0] });
+     if (out_off != 0 or xs_off != 0 or st_off != 0 or proj_off != 0) return null;
+     // Eight K slices, left unreduced for the write-back.
+     const sk: usize = 8;
+-    const n: usize = 2560;
++    const n: usize = 2048;
+     var part_b = try cuda.DeviceBuffer.alloc(driver, sk * n * 4);
+     defer part_b.free();
+     try qmm.partials(driver, stream.*, gout.ptr, gxs.ptr, w_b.ptr, s_b.ptr, b_b.ptr, branch.ptr, part_b.ptr, 1, n, value_dim, sk);
+diff --git a/zig/src/families/flashnext/cuda_heads.zig b/zig/src/families/flashnext/cuda_heads.zig
+index 79846c164..a841de534 100644
+--- a/zig/src/families/flashnext/cuda_heads.zig
++++ b/zig/src/families/flashnext/cuda_heads.zig
+@@ -11,9 +11,9 @@ pub const Heads = struct {
+     kv: u32,
+ 
+     /// The checkpoint's whole layer: what one rank holds today, and the MTP head always.
+-    pub const full: Heads = .{ .nk = 16, .nv = 48, .q = 24, .kv = 2 };
+-    /// One rank's half under the head split: key and value heads halved (1:3 kept), one KV head and its 12 queries.
+-    pub const half: Heads = .{ .nk = 8, .nv = 24, .q = 12, .kv = 1 };
++    pub const full: Heads = .{ .nk = 16, .nv = 32, .q = 16, .kv = 2 };
++    /// One rank's half under the head split: key and value heads halved (1:2 kept), one KV head and its 8 queries.
++    pub const half: Heads = .{ .nk = 8, .nv = 16, .q = 8, .kv = 1 };
+ 
+     pub fn eql(a: Heads, b: Heads) bool {
+         return a.nk == b.nk and a.nv == b.nv and a.q == b.q and a.kv == b.kv;
+@@ -59,7 +59,7 @@ comptime {
+     std.debug.assert(f.nk == gdn.nk and f.nv == gdn.nv and f.q == wt.q_heads and f.kv == wt.kv_heads);
+     std.debug.assert(f.convDim() == gdn.conv_dim and f.projWidth() == gdn.proj_width and f.valueDim() == gdn.value_dim);
+     std.debug.assert(f.projN() == wt.proj_n and f.kvRow() == wt.kv_heads * wt.head_dim * 2);
+-    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and h.nv == 3 * h.nk);
++    for ([_]Heads{ f, Heads.half }) |h| std.debug.assert(h.q * wt.head_dim == h.valueDim() and h.nv == 2 * h.nk);
+ }
+ 
+ test "the full heads' widths are the checkpoint constants they replace" {
+@@ -73,12 +73,12 @@ test "the full heads' widths are the checkpoint constants they replace" {
+     try std.testing.expectEqual(@as(usize, 1024), f.kvRow());
+ }
+ 
+-test "half the heads: 5,120 conv channels, 8,240-wide DeltaNet rows, 3,072 values, 7,296-wide attention rows" {
++test "half the heads: 4,096 conv channels, 6,176-wide DeltaNet rows, 2,048 values, 5,248-wide attention rows" {
+     const h = Heads.half;
+-    try std.testing.expectEqual(@as(usize, 5120), h.convDim());
+-    try std.testing.expectEqual(@as(usize, 8240), h.projWidth());
+-    try std.testing.expectEqual(@as(usize, 3072), h.valueDim());
+-    try std.testing.expectEqual(@as(usize, 7296), h.projN());
++    try std.testing.expectEqual(@as(usize, 4096), h.convDim());
++    try std.testing.expectEqual(@as(usize, 6176), h.projWidth());
++    try std.testing.expectEqual(@as(usize, 2048), h.valueDim());
++    try std.testing.expectEqual(@as(usize, 5248), h.projN());
+     try std.testing.expectEqual(@as(usize, 512), h.kvRow());
+     try std.testing.expectEqual(h.q / h.kv, Heads.full.q / Heads.full.kv);
+ }
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index f5efdbb9c..55b2331d5 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -25,7 +25,7 @@ pub const captured_head_entries = [_][]const u8{ "_rmsnorm", "_add_streams" };
+ pub fn Namespace(comptime Tri: type) type {
+     return struct {
+         pub const model_type = "qwen4_exp";
+-        pub const formats: []const []const u8 = &.{ "mlx-q4g32", "modelopt-mixed", "tfq3" };
++        pub const formats: []const []const u8 = &.{ "mlx-q4g32", "modelopt-mixed", "tfq3", "fp8-block128" };
+         // the model's window: past 2,048 keys the block indexer picks each row's 512 best blocks of 4 (cuda_batch.zig)
+         pub const default_context: i64 = @intCast(prompt.max_tokens);
+         // a prompt runs on the batched pass in chunks of this many rows, one a prefill_step: no staggered segments
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 6fe1da8e5..2987224a8 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -27,7 +27,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+     const checked = try config.read(gpa, io, dir);
+     const mode = checked.mode;
+     if (captured != null and !@import("cuda_widths.zig").capturedServes(checked.widths)) {
+-        std.log.err("flashnext: config.json's num_experts_per_tok is {d}; a captured kernel set routes top-10 only", .{checked.widths.top_k});
++        std.log.err("flashnext: config.json's num_experts_per_tok is {d}; a captured kernel set routes top-{d} only", .{ checked.widths.top_k, @import("cuda_prompt_wt.zig").slots - 1 });
+         return error.FlashNextWidthsOnCapturedGlue;
+     }
+     if (o.tp != 1 and mode != .modelopt and mode != .tfq3) return error.FlashNextRanksNeedModelopt;
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index 687e46c7b..177d0f69e 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -39,7 +39,7 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+     const gate = try std.fmt.bufPrint(&buf, "{s}.shared_expert.gate_proj.weight", .{prefix});
+     const width = (try store.tensor(gate)).dim(0);
+     if (!@import("cuda_widths.zig").sharedSupported(width)) {
+-        std.log.err("flashnext: {s} has {d} rows; the supported shared expert widths are 640 and 1280", .{ gate, width });
++        std.log.err("flashnext: {s} has {d} rows; the supported shared expert widths are {d} and {d}", .{ gate, width, wt.moe_w, 2 * wt.moe_w });
+         return error.UnexpectedTensor;
+     }
+     // The shared branch participates exactly once in the sum across ranks.
+diff --git a/zig/src/families/flashnext/cuda_moe.zig b/zig/src/families/flashnext/cuda_moe.zig
+index c4de96f6c..e23371ba2 100644
+--- a/zig/src/families/flashnext/cuda_moe.zig
++++ b/zig/src/families/flashnext/cuda_moe.zig
+@@ -5,11 +5,11 @@ const cuda = @import("cuda");
+ const embed = @import("cuda_embed.zig");
+ const hc = @import("cuda_hc.zig");
+ 
+-const count: usize = 512;
+-const top_k: usize = 10;
++const count: usize = 256;
++const top_k: usize = 8;
+ const slots: usize = top_k + 1;
+-const dims: usize = 2560;
+-const width: usize = 640;
++const dims: usize = 2048;
++const width: usize = 512;
+ const routed_rows: usize = count + 1;
+ const tile: usize = 16;
+ const block_bytes: usize = 160 * 4;
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index 70b48b25b..2dffdb009 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -135,7 +135,7 @@ pub fn probeWidths(rows: *[max_rows]usize) usize {
+ 
+ /// A drafting round's rows at most: a shared verify's (TF_FLASHNEXT_WINDOW_ROWS lowers it; 0: each alone).
+ pub const round_rows: usize = 64;
+-/// qmm.split_for(2560, 2560): fc_embedding and fc_hidden sum K in four slices, in order.
++/// qmm.split_for(2048, 2048): fc_embedding and fc_hidden sum K in four slices, in order.
+ pub const fc_sk: usize = 4;
+ /// Head rows one launch takes at most (a prompt's rows go through in pieces).
+ pub const piece_rows: usize = 256;
+diff --git a/zig/src/families/flashnext/cuda_mtp_bytes.zig b/zig/src/families/flashnext/cuda_mtp_bytes.zig
+index 377521afa..c419d7564 100644
+--- a/zig/src/families/flashnext/cuda_mtp_bytes.zig
++++ b/zig/src/families/flashnext/cuda_mtp_bytes.zig
+@@ -45,36 +45,36 @@ test "the head's bytes: NVFP4 experts as before, FP8 routed experts a byte a wei
+     const before = (wt.experts_n + 1) * 3 * wt.moe_w * dims / 2 * 5 / 4 + (wt.proj_n + dims) * dims / 2 * 5 / 4 + 79_591 * dims / 2 * 5 / 4 + 2 * dims * dims / 2 * 5 / 4;
+     try std.testing.expectEqual(@as(usize, 24_832), split_bytes);
+     try std.testing.expectEqual(before + @import("cuda_draw_batch.zig").bytes + @import("cuda_draft_draw.zig").scoreBytes(79_591) + split_bytes, headBytes(false, .{ .width = wt.moe_w }));
+-    // an expert's three projections: 640 x 2560 bytes and 5 x 20 scales each, against 5/8 of a byte a weight
+-    try std.testing.expectEqual(wt.experts_n * (3 * (640 * 2560 + 5 * 20 * 4) - 3 * 640 * 2560 * 5 / 8), headBytes(true, .{ .width = wt.moe_w }) - headBytes(false, .{ .width = wt.moe_w }));
++    // an expert's three projections: 512 x 2048 bytes and 4 x 16 scales each, against 5/8 of a byte a weight
++    try std.testing.expectEqual(wt.experts_n * (3 * (512 * 2048 + 4 * 16 * 4) - 3 * 512 * 2048 * 5 / 8), headBytes(true, .{ .width = wt.moe_w }) - headBytes(false, .{ .width = wt.moe_w }));
+ }
+ 
+-test "a 1280-wide shared expert adds its three projections: the 3,072,000 bytes the 640 width undercounted" {
+-    // gate, up and down at 5/8 of a byte a weight over the 640 rows a 1280-wide expert adds
+-    const added = 3 * (1280 - wt.moe_w) * dims / 2 * 5 / 4;
+-    try std.testing.expectEqual(@as(usize, 3_072_000), added);
+-    try std.testing.expectEqual(added, headBytes(false, .{ .width = 1280 }) - headBytes(false, .{ .width = wt.moe_w }));
+-    try std.testing.expectEqual(added, headBytes(true, .{ .width = 1280 }) - headBytes(true, .{ .width = wt.moe_w }));
++test "a 1024-wide shared expert adds its three projections: the 1,966,080 bytes the 512 width undercounted" {
++    // gate, up and down at 5/8 of a byte a weight over the 512 rows a 1024-wide expert adds
++    const added = 3 * (1024 - wt.moe_w) * dims / 2 * 5 / 4;
++    try std.testing.expectEqual(@as(usize, 1_966_080), added);
++    try std.testing.expectEqual(added, headBytes(false, .{ .width = 1024 }) - headBytes(false, .{ .width = wt.moe_w }));
++    try std.testing.expectEqual(added, headBytes(true, .{ .width = 1024 }) - headBytes(true, .{ .width = wt.moe_w }));
+     // the routed experts' format moves the head by the same bytes at either shared width
+-    try std.testing.expectEqual(headBytes(true, .{ .width = wt.moe_w }) - headBytes(false, .{ .width = wt.moe_w }), headBytes(true, .{ .width = 1280 }) - headBytes(false, .{ .width = 1280 }));
++    try std.testing.expectEqual(headBytes(true, .{ .width = wt.moe_w }) - headBytes(false, .{ .width = wt.moe_w }), headBytes(true, .{ .width = 1024 }) - headBytes(false, .{ .width = 1024 }));
+ }
+ 
+ test "the shared expert's bytes follow the form it is stored in: affine, BF16 and MXFP8 at both widths" {
+-    const bf16: Shared = .{ .width = 1280, .gate = .bf16, .up = .bf16, .down = .bf16 };
+-    const mxfp8: Shared = .{ .width = 1280, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 };
+-    // the whole expert against no shared rows: 9,830,400 weights at 5/8, two BF16 bytes, a code and a scale a 32
+-    try std.testing.expectEqual(@as(usize, 6_144_000), headBytes(false, .{ .width = 1280 }) - headBytes(false, .{ .width = 0 }));
+-    try std.testing.expectEqual(@as(usize, 19_660_800), headBytes(false, bf16) - headBytes(false, .{ .width = 0 }));
+-    try std.testing.expectEqual(@as(usize, 10_137_600), headBytes(false, mxfp8) - headBytes(false, .{ .width = 0 }));
+-    // the correction's own rows, 640 wider: 9,830,400 bytes BF16 and 5,068,800 MXFP8 against 3,072,000 affine
+-    const affine_added = headBytes(false, .{ .width = 1280 }) - headBytes(false, .{ .width = wt.moe_w });
++    const bf16: Shared = .{ .width = 1024, .gate = .bf16, .up = .bf16, .down = .bf16 };
++    const mxfp8: Shared = .{ .width = 1024, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 };
++    // the whole expert against no shared rows: 6,291,456 weights at 5/8, two BF16 bytes, a code and a scale a 32
++    try std.testing.expectEqual(@as(usize, 3_932_160), headBytes(false, .{ .width = 1024 }) - headBytes(false, .{ .width = 0 }));
++    try std.testing.expectEqual(@as(usize, 12_582_912), headBytes(false, bf16) - headBytes(false, .{ .width = 0 }));
++    try std.testing.expectEqual(@as(usize, 6_488_064), headBytes(false, mxfp8) - headBytes(false, .{ .width = 0 }));
++    // the correction's own rows, 512 wider: 6,291,456 bytes BF16 and 3,244,032 MXFP8 against 1,966,080 affine
++    const affine_added = headBytes(false, .{ .width = 1024 }) - headBytes(false, .{ .width = wt.moe_w });
+     const bf16_added = headBytes(false, bf16) - headBytes(false, .{ .width = wt.moe_w, .gate = .bf16, .up = .bf16, .down = .bf16 });
+     const mxfp8_added = headBytes(false, mxfp8) - headBytes(false, .{ .width = wt.moe_w, .gate = .mxfp8, .up = .mxfp8, .down = .mxfp8 });
+-    try std.testing.expectEqual(@as(usize, 9_830_400), bf16_added);
+-    try std.testing.expectEqual(@as(usize, 5_068_800), mxfp8_added);
+-    try std.testing.expectEqual(@as(usize, 6_758_400), bf16_added - affine_added);
+-    try std.testing.expectEqual(@as(usize, 1_996_800), mxfp8_added - affine_added);
++    try std.testing.expectEqual(@as(usize, 6_291_456), bf16_added);
++    try std.testing.expectEqual(@as(usize, 3_244_032), mxfp8_added);
++    try std.testing.expectEqual(@as(usize, 4_325_376), bf16_added - affine_added);
++    try std.testing.expectEqual(@as(usize, 1_277_952), mxfp8_added - affine_added);
+     // one projection at another form is priced on its own: the same head's BF16 down projection costs the difference
+-    const bf16_down: Shared = .{ .width = 1280, .gate = .mxfp8, .up = .mxfp8, .down = .bf16 };
+-    try std.testing.expectEqual(sharedBytes(dims, 1280, .bf16) - sharedBytes(dims, 1280, .mxfp8), headBytes(false, bf16_down) - headBytes(false, mxfp8));
++    const bf16_down: Shared = .{ .width = 1024, .gate = .mxfp8, .up = .mxfp8, .down = .bf16 };
++    try std.testing.expectEqual(sharedBytes(dims, 1024, .bf16) - sharedBytes(dims, 1024, .mxfp8), headBytes(false, bf16_down) - headBytes(false, mxfp8));
+ }
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index 638b772be..41c60e6f4 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -373,19 +373,19 @@ test "a draft at 65,536 tokens and 1,536-row chunks: the head's cache whole, sav
+     // the switch off sizes the shipped 32 rows; a load whose boot check runs, the pending-row log's 48
+     const Size = struct { on: bool, w: usize, full: usize, half: usize, stream: usize };
+     for ([_]Size{
+-        .{ .on = false, .w = 32, .full = 356_905_472, .half = 280_191_488, .stream = 1_395_069_440 },
+-        .{ .on = true, .w = 48, .full = 384_170_752, .half = 297_964_288, .stream = 1_412_842_240 },
++        .{ .on = false, .w = 32, .full = 285118976, .half = 241066496, .stream = 1154212352 },
++        .{ .on = true, .w = 48, .full = 305191680, .half = 255210240, .stream = 1168356096 },
+     }) |s| {
+         mtp.sizeWindow(s.on);
+         try std.testing.expectEqual(s.w, Draft.Layout.of(.full).rows);
+         // the head's cache: two KV heads of 256, 128 indexer keys a position, a pooled row a block of 4
+         const head: usize = cap * (2 * 2 * 256 * 2 + 128 * 2) + cap / 4 * 128 * 2;
+         // streams rows, the head's output row, a window's scores, the draft head's, best values and 64 candidates
+-        const buffers: usize = rows * 4 * 2560 * 2 + 4 * 2560 * 2 + s.w * 248320 * 2 + draft_n * 2 + s.w * 16 + s.w * 64 * 6;
+-        // saved: 36 conv windows, 36 layers' w projection rows, the n-gram tail and w n-gram rows; 36 spare states
+-        const tail: usize = 9 * 4 * 2560 * 2 + s.w * 4 * 2560 * 2;
+-        const full: usize = 36 * 3 * 10240 * 2 + 36 * s.w * 16480 * 2 + tail + 36 * 48 * 128 * 128 * 4;
+-        const half: usize = 36 * 3 * 5120 * 2 + 36 * s.w * 8240 * 2 + tail + 36 * 24 * 128 * 128 * 4;
++        const buffers: usize = rows * 4 * 2048 * 2 + 4 * 2048 * 2 + s.w * 248320 * 2 + draft_n * 2 + s.w * 16 + s.w * 64 * 6;
++        // saved: 30 conv windows, 30 layers' w projection rows, the n-gram tail and w n-gram rows; 30 spare states
++        const tail: usize = 9 * 4 * 2048 * 2 + s.w * 4 * 2048 * 2;
++        const full: usize = 30 * 3 * 8192 * 2 + 30 * s.w * 12352 * 2 + tail + 30 * 32 * 128 * 128 * 4;
++        const half: usize = 30 * 3 * 4096 * 2 + 30 * s.w * 6176 * 2 + tail + 30 * 16 * 128 * 128 * 4;
+         try std.testing.expectEqual(head + buffers + full, Draft.bytes(cap, draft_n, rows, .full));
+         try std.testing.expectEqual(head + buffers + half, Draft.bytes(cap, draft_n, rows, .half));
+         try std.testing.expectEqual(s.full, Draft.bytes(cap, draft_n, rows, .full));
+@@ -422,14 +422,14 @@ test "blank TF_FLASHNEXT_KEEP_LATE: unset, empty or whitespace-only text asks fo
+ test "the saved pieces follow one another at the model's heads, and the spares hold its states" {
+     defer mtp.buffer_rows = mtp.base_rows;
+     // the shipped 32 rows' saved bytes with the switch off, the log's 48 rows' for a load whose boot check runs
+-    for ([_]bool{ false, true }, [_][2]usize{ .{ 41_021_440, 20_930_560 }, .{ 60_334_080, 30_750_720 } }) |on, saved| {
++    for ([_]bool{ false, true }, [_][2]usize{ .{ 25862144, 13266944 }, .{ 37982208, 19458048 } }) |on, saved| {
+         mtp.sizeWindow(on);
+         for ([_]Heads{ .full, .half }) |h| {
+             const l = Draft.Layout.of(h);
+-            try std.testing.expectEqual(@as(usize, 36 * 3 * h.convDim() * 2), l.proj_at);
+-            try std.testing.expectEqual(l.proj_at + 36 * l.rows * h.projWidth() * 2, l.tail_at);
+-            try std.testing.expectEqual(l.tail_at + 9 * 4 * 2560 * 2, l.nrow_at);
+-            try std.testing.expectEqual(l.nrow_at + l.rows * 4 * 2560 * 2, l.saved);
++            try std.testing.expectEqual(@as(usize, 30 * 3 * h.convDim() * 2), l.proj_at);
++            try std.testing.expectEqual(l.proj_at + 30 * l.rows * h.projWidth() * 2, l.tail_at);
++            try std.testing.expectEqual(l.tail_at + 9 * 4 * 2048 * 2, l.nrow_at);
++            try std.testing.expectEqual(l.nrow_at + l.rows * 4 * 2048 * 2, l.saved);
+             try std.testing.expectEqual(sizes.stateBytes(h), l.state);
+             try std.testing.expect(l.heads.eql(h));
+         }
+diff --git a/zig/src/families/flashnext/cuda_ple_gather_lanes.zig b/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
+index da641c245..e83d08bf4 100644
+--- a/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
++++ b/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
+@@ -105,7 +105,7 @@ const base = "layers.1.ple.ple_embedding.ngram_embedding";
+ const config =
+     \\{"text_config":{"num_hidden_layers":2,"hidden_size":32,"vocab_size":100,"ple_layer_ids":[2],
+     \\ "ngram_size":3,"heads_per_ngram":2,"ngram_vocab_size_base":13,"make_ngram_vocab_size_divisible_by":2,
+-    \\ "split_ngram_parts":2,"ple_embed_dim":2560,"eos_token_id":99}}
++    \\ "split_ngram_parts":2,"ple_embed_dim":2048,"eos_token_id":99}}
+ ;
+ 
+ const Kind = enum { nvfp4, mlx };
+diff --git a/zig/src/families/flashnext/cuda_projection_load_test.zig b/zig/src/families/flashnext/cuda_projection_load_test.zig
+index 432b2bbca..03067b956 100644
+--- a/zig/src/families/flashnext/cuda_projection_load_test.zig
++++ b/zig/src/families/flashnext/cuda_projection_load_test.zig
+@@ -157,7 +157,7 @@ const Whole = struct {
+     dtype: @FieldType(Tensor, "dtype") = .bf16,
+ 
+     const names = [_][]const u8{ "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "q_proj", "k_proj", "v_proj", "indexer.index_qk_proj" };
+-    const counts = [_]usize{ 10240, 6144, 48, 48, 12288, 512, 512, 640 };
++    const counts = [_]usize{ 8192, 4096, 32, 32, 8192, 512, 512, 640 };
+ 
+     fn part(name: []const u8) !usize {
+         if (!std.mem.startsWith(u8, name, "root.") or !std.mem.endsWith(u8, name, ".weight")) return error.MissingTensor;
+@@ -199,7 +199,7 @@ test "the head split keeps each stitched part's ranged rows in order, and two ra
+         var seen: [4][12288]u8 = @splat(@splat(0));
+         for (0..2) |r| {
+             const s = if (linear) try heads_cut.delta(.half, r) else try heads_cut.attention(.half, r);
+-            try std.testing.expectEqual(@as(usize, if (linear) 8240 else 7296), s.n);
++            try std.testing.expectEqual(@as(usize, if (linear) 6176 else 5248), s.n);
+             const bytes = try source.stitchCut(a, &fake, "root", &parts, &s.ranges, s.n, k64);
+             defer a.free(bytes);
+             try std.testing.expectEqual(s.n * k64 * 2, bytes.len);
+@@ -235,61 +235,60 @@ fn expectRanges(want: []const [2]usize, got: Ranges) !void {
+ test "each rank's ranges are the design's: q, k, v, z, b, a, the attention heads, the indexer whole" {
+     for (0..2) |r| {
+         const d = try heads_cut.delta(.half, r);
+-        const qkv = [_][2]usize{ .{ 1024 * r, 1024 * r + 1024 }, .{ 2048 + 1024 * r, 3072 + 1024 * r }, .{ 4096 + 3072 * r, 7168 + 3072 * r } };
++        const qkv = [_][2]usize{ .{ 1024 * r, 1024 * r + 1024 }, .{ 2048 + 1024 * r, 3072 + 1024 * r }, .{ 4096 + 2048 * r, 6144 + 2048 * r } };
+         try expectRanges(&qkv, d.ranges[0]);
+-        try expectRanges(&.{.{ 3072 * r, 3072 * r + 3072 }}, d.ranges[1]);
+-        for (d.ranges[2..]) |kept| try expectRanges(&.{.{ 24 * r, 24 * r + 24 }}, kept);
++        try expectRanges(&.{.{ 2048 * r, 2048 * r + 2048 }}, d.ranges[1]);
++        for (d.ranges[2..]) |kept| try expectRanges(&.{.{ 16 * r, 16 * r + 16 }}, kept);
+         try expectRanges(&qkv, try heads_cut.convChannels(.half, r));
+         const t = try heads_cut.attention(.half, r);
+-        try expectRanges(&.{.{ 6144 * r, 6144 * r + 6144 }}, t.ranges[0]);
++        try expectRanges(&.{.{ 4096 * r, 4096 * r + 4096 }}, t.ranges[0]);
+         for (t.ranges[1..3]) |kept| try expectRanges(&.{.{ 256 * r, 256 * r + 256 }}, kept);
+         try expectRanges(&.{.{ 0, 640 }}, t.ranges[3]);
+     }
+     const whole = try heads_cut.delta(.full, 0);
+-    try std.testing.expectEqual(@as(usize, 16480), whole.n);
+-    try expectRanges(&.{.{ 0, 6144 }}, whole.ranges[1]);
+-    try std.testing.expectEqual(@as(usize, 13952), (try heads_cut.attention(.full, 0)).n);
++    try std.testing.expectEqual(@as(usize, 12352), whole.n);
++    try expectRanges(&.{.{ 0, 4096 }}, whole.ranges[1]);
++    try std.testing.expectEqual(@as(usize, 9856), (try heads_cut.attention(.full, 0)).n);
+     try std.testing.expectError(error.UnevenHeadSplit, heads_cut.delta(.full, 1));
+     try std.testing.expectError(error.UnevenHeadSplit, heads_cut.attention(.half, 2));
+-    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.delta(.{ .nk = 8, .nv = 24, .q = 24, .kv = 2 }, 0));
+-    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.valueHeads(.{ .nk = 0, .nv = 24, .q = 12, .kv = 1 }, 0));
+-    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.valueHeads(.{ .nk = 8, .nv = 0x80000018, .q = 12, .kv = 1 }, 0));
++    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.delta(.{ .nk = 8, .nv = 16, .q = 16, .kv = 2 }, 0));
++    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.valueHeads(.{ .nk = 0, .nv = 16, .q = 8, .kv = 1 }, 0));
++    try std.testing.expectError(error.UnevenHeadSplit, heads_cut.valueHeads(.{ .nk = 8, .nv = 0x80000010, .q = 8, .kv = 1 }, 0));
+ }
+ 
+ test "a cut projection pins the whole stitched shape's K slices, so each kept row plans as the whole one does" {
+     for ([_]bool{ true, false }) |linear| {
+-        const whole_n: usize = if (linear) 16480 else 13952;
++        const whole_n: usize = if (linear) 12352 else 9856;
+         for (0..2) |r| {
+             const s = if (linear) try heads_cut.delta(.half, r) else try heads_cut.attention(.half, r);
+-            try std.testing.expectEqual(qmmf.splitK(whole_n, 2560), s.sk);
+-            try std.testing.expect(qmmf.splitK(s.n, 2560) != s.sk);
+-            const w = try qmmf.pinned(cuda.modelopt.bf16Weight(0, s.n, 2560), s.sk);
++            try std.testing.expectEqual(qmmf.splitK(whole_n, 2048), s.sk);
++            const w = try qmmf.pinned(cuda.modelopt.bf16Weight(0, s.n, 2048), s.sk);
+             for ([_]bool{ true, false }) |cl| for ([_]usize{ 1, 16, 64, 1536 }) |m| {
+-                try std.testing.expectEqual(qmmf.plan(m, whole_n, 2560, cl), qmmf.planFor(m, w, cl));
++                try std.testing.expectEqual(qmmf.plan(m, whole_n, 2048, cl), qmmf.planFor(m, w, cl));
+             };
+         }
+     }
+ }
+ 
+-test "conv1d keeps the rank's q, k and v channels, and A_log and dt_bias its 24 value heads" {
++test "conv1d keeps the rank's q, k and v channels, and A_log and dt_bias its 16 value heads" {
+     const a = std.testing.allocator;
+-    const whole = try a.alloc(u8, 10240 * 4 * 2);
++    const whole = try a.alloc(u8, 8192 * 4 * 2);
+     defer a.free(whole);
+-    for (0..10240 * 4) |i| std.mem.writeInt(u16, whole[i * 2 ..][0..2], Whole.value(9, i), .little);
+-    const t: Tensor = .{ .dtype = .bf16, .rank = 3, .shape = .{ 10240, 1, 4, 1, 1 }, .bytes = whole };
+-    var values: [48]f32 = undefined;
++    for (0..8192 * 4) |i| std.mem.writeInt(u16, whole[i * 2 ..][0..2], Whole.value(9, i), .little);
++    const t: Tensor = .{ .dtype = .bf16, .rank = 3, .shape = .{ 8192, 1, 4, 1, 1 }, .bytes = whole };
++    var values: [32]f32 = undefined;
+     for (&values, 0..) |*v, i| v.* = @floatFromInt(i);
+     for (0..2) |r| {
+         const local = try heads_cut.convRows(a, t, .half, r);
+         defer a.free(local);
+-        try std.testing.expectEqual(@as(usize, 5120 * 4 * 2), local.len);
+-        for (0..5120) |row| {
+-            const channel = if (row < 1024) 1024 * r + row else if (row < 2048) 2048 + 1024 * r + row - 1024 else 4096 + 3072 * r + row - 2048;
++        try std.testing.expectEqual(@as(usize, 4096 * 4 * 2), local.len);
++        for (0..4096) |row| {
++            const channel = if (row < 1024) 1024 * r + row else if (row < 2048) 2048 + 1024 * r + row - 1024 else 4096 + 2048 * r + row - 2048;
+             try std.testing.expectEqualSlices(u8, whole[channel * 8 ..][0..8], local[row * 8 ..][0..8]);
+         }
+         const kept = try heads_cut.valueSlice(&values, .half, r);
+-        try std.testing.expectEqual(@as(usize, 24), kept.len);
+-        for (kept, 0..) |v, i| try std.testing.expectEqual(@as(f32, @floatFromInt(24 * r + i)), v);
++        try std.testing.expectEqual(@as(usize, 16), kept.len);
++        for (kept, 0..) |v, i| try std.testing.expectEqual(@as(f32, @floatFromInt(16 * r + i)), v);
+     }
+     var short = t;
+     short.bytes = whole[0 .. whole.len - 2];
+@@ -297,7 +296,7 @@ test "conv1d keeps the rank's q, k and v channels, and A_log and dt_bias its 24
+     var other = t;
+     other.dtype = .f32;
+     try std.testing.expectError(error.UnexpectedTensor, heads_cut.convRows(a, other, .half, 0));
+-    try std.testing.expectError(error.UnexpectedTensor, heads_cut.valueSlice(values[0..24], .half, 0));
++    try std.testing.expectError(error.UnexpectedTensor, heads_cut.valueSlice(values[0..16], .half, 0));
+ }
+ 
+ test "stitched cuts refuse MXFP8 and affine parts, other widths and a wrong local row count" {
+diff --git a/zig/src/families/flashnext/cuda_prompt_wt.zig b/zig/src/families/flashnext/cuda_prompt_wt.zig
+index dd53e72c7..06981ce37 100644
+--- a/zig/src/families/flashnext/cuda_prompt_wt.zig
++++ b/zig/src/families/flashnext/cuda_prompt_wt.zig
+@@ -7,28 +7,28 @@ const hc = @import("cuda_hc.zig");
+ const qmm = @import("cuda_qmm.zig");
+ const gdn = @import("cuda_gdn.zig");
+ 
+-pub const layers_n: usize = 48;
+-pub const linear_n: usize = 36;
+-pub const attn_n: usize = 12;
+-pub const dims: usize = 2560;
++pub const layers_n: usize = 40;
++pub const linear_n: usize = 30;
++pub const attn_n: usize = 10;
++pub const dims: usize = 2048;
+ pub const streams: usize = 4;
+ pub const wide: usize = streams * dims;
+-pub const low: usize = 320;
++pub const low: usize = 256;
+ pub const eps: f32 = 1e-6;
+ pub const vocab: usize = 248320;
+-pub const experts_n: usize = 512;
+-pub const slots: usize = 11;
+-pub const moe_w: usize = 640;
++pub const experts_n: usize = 256;
++pub const slots: usize = 9;
++pub const moe_w: usize = 512;
+ pub const block_bytes: usize = 160 * 4;
+ pub const tile: usize = 16;
+-pub const q_heads: usize = 24;
++pub const q_heads: usize = 16;
+ pub const kv_heads: usize = 2;
+ pub const head_dim: usize = 256;
+ pub const index_heads: usize = 4;
+ pub const index_dim: usize = 128;
+ pub const half: usize = 32;
+-pub const proj_n: usize = 13952;
+-pub const out_k: usize = 6144;
++pub const proj_n: usize = 9856;
++pub const out_k: usize = 4096;
+ /// Chunks of 512 keys a row's attention reads at most: 2,048 selected keys plus a tail, or 2,051 dense keys.
+ pub const nch: usize = 5;
+ pub const dense_nch: usize = 3;
+@@ -40,7 +40,7 @@ pub const index_idw: usize = index_top * index_ratio + index_ratio;
+ /// Keys a dense row reads at most before selection starts: (top + 1) x ratio - 1.
+ pub const dense_keys: usize = (index_top + 1) * index_ratio - 1;
+ /// The model's window (config max_position_embeddings).
+-pub const window: usize = 262144;
++pub const window: usize = 1048576;
+ pub const ple_layer: usize = 1;
+ pub const inj_stride: usize = 16;
+ pub const wts_stride: usize = 48;
+diff --git a/zig/src/families/flashnext/cuda_rank_memory.zig b/zig/src/families/flashnext/cuda_rank_memory.zig
+index bad76b127..4da30bed8 100644
+--- a/zig/src/families/flashnext/cuda_rank_memory.zig
++++ b/zig/src/families/flashnext/cuda_rank_memory.zig
+@@ -93,11 +93,11 @@ test "rank estimates under the dense split count each rank's out-projection outp
+ }
+ 
+ test "rank estimates under the head split count each rank's in-projection rows, conv channels and gate values" {
+-    const k = 2560;
++    const k = 2048;
+     const Part = struct { name: []const u8, n: usize, kept: usize };
+-    const delta = [_]Part{ .{ .name = "in_proj_qkv", .n = 10240, .kept = 5120 }, .{ .name = "in_proj_z", .n = 6144, .kept = 3072 }, .{ .name = "in_proj_b", .n = 48, .kept = 24 }, .{ .name = "in_proj_a", .n = 48, .kept = 24 } };
+-    const attn = [_]Part{ .{ .name = "q_proj", .n = 12288, .kept = 6144 }, .{ .name = "k_proj", .n = 512, .kept = 256 }, .{ .name = "v_proj", .n = 512, .kept = 256 }, .{ .name = "indexer.index_qk_proj", .n = 640, .kept = 640 } };
+-    for ([_][]const Part{ &delta, &attn }, [_][]const u8{ "0.linear_attn.", "3.self_attn." }, [_]usize{ 8320, 7296 }) |parts, class, packed_rows| {
++    const delta = [_]Part{ .{ .name = "in_proj_qkv", .n = 8192, .kept = 4096 }, .{ .name = "in_proj_z", .n = 4096, .kept = 2048 }, .{ .name = "in_proj_b", .n = 32, .kept = 16 }, .{ .name = "in_proj_a", .n = 32, .kept = 16 } };
++    const attn = [_]Part{ .{ .name = "q_proj", .n = 8192, .kept = 4096 }, .{ .name = "k_proj", .n = 512, .kept = 256 }, .{ .name = "v_proj", .n = 512, .kept = 256 }, .{ .name = "indexer.index_qk_proj", .n = 640, .kept = 640 } };
++    for ([_][]const Part{ &delta, &attn }, [_][]const u8{ "0.linear_attn.", "3.self_attn." }, [_]usize{ 6272, 5248 }) |parts, class, packed_rows| {
+         var split: [2]u64 = .{ 0, 0 };
+         var buf: [120]u8 = undefined;
+         for (parts) |p| {
+@@ -108,22 +108,22 @@ test "rank estimates under the head split count each rank's in-projection rows,
+             try std.testing.expectEqual(@as(u64, cuda.nvfp4.padded(p.n) * k * 2), try tensorBytes(name, e, 2, 1, false));
+             try std.testing.expect(try tensorBytes(name, e, 2, 0, true) >= p.kept * k * 2);
+         }
+-        // the parts' shares sum to the stitched cut as one BF16 pack pads it: 8,240 rows to 8,320, 7,296 to itself
++        // the parts' shares sum to the stitched cut as one BF16 pack pads it: 6,176 rows to 6,272, 5,248 to itself
+         for (split) |sum| try std.testing.expectEqual(@as(u64, packed_rows * k * 2), sum);
+     }
+-    const conv: Entry = .{ .dtype = .bf16, .rank = 3, .shape = .{ 10240, 1, 4, 1, 1 }, .begin = 0, .end = 10240 * 4 * 2 };
++    const conv: Entry = .{ .dtype = .bf16, .rank = 3, .shape = .{ 8192, 1, 4, 1, 1 }, .begin = 0, .end = 8192 * 4 * 2 };
+     const conv_name = "model.language_model.layers.0.linear_attn.conv1d.weight";
+-    for (0..2) |rank| try std.testing.expectEqual(@as(u64, 5120 * 4 * 2), try tensorBytes(conv_name, conv, 2, rank, true));
+-    try std.testing.expectEqual(@as(u64, 10240 * 4 * 2), try tensorBytes(conv_name, conv, 2, 1, false));
+-    const gates: Entry = .{ .dtype = .f32, .rank = 1, .shape = .{ 48, 1, 1, 1, 1 }, .begin = 0, .end = 48 * 4 };
++    for (0..2) |rank| try std.testing.expectEqual(@as(u64, 4096 * 4 * 2), try tensorBytes(conv_name, conv, 2, rank, true));
++    try std.testing.expectEqual(@as(u64, 8192 * 4 * 2), try tensorBytes(conv_name, conv, 2, 1, false));
++    const gates: Entry = .{ .dtype = .f32, .rank = 1, .shape = .{ 32, 1, 1, 1, 1 }, .begin = 0, .end = 32 * 4 };
+     for ([_][]const u8{ "model.language_model.layers.0.linear_attn.A_log", "model.language_model.layers.0.linear_attn.dt_bias" }) |name| {
+-        for (0..2) |rank| try std.testing.expectEqual(@as(u64, 24 * 4), try tensorBytes(name, gates, 2, rank, true));
+-        try std.testing.expectEqual(@as(u64, 48 * 4), try tensorBytes(name, gates, 2, 0, false));
++        for (0..2) |rank| try std.testing.expectEqual(@as(u64, 16 * 4), try tensorBytes(name, gates, 2, rank, true));
++        try std.testing.expectEqual(@as(u64, 32 * 4), try tensorBytes(name, gates, 2, 0, false));
+     }
+     // the norms stay whole on both ranks, and the MTP head's layer is the draft's to price
+     const norm: Entry = .{ .dtype = .bf16, .rank = 1, .shape = .{ 128, 1, 1, 1, 1 }, .begin = 0, .end = 256 };
+     try std.testing.expectEqual(@as(u64, 256), try tensorBytes("model.language_model.layers.0.linear_attn.norm.weight", norm, 2, 1, true));
+-    const q: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 12288, k, 1, 1, 1 }, .begin = 0, .end = 12288 * k * 2 };
++    const q: Entry = .{ .dtype = .bf16, .rank = 2, .shape = .{ 8192, k, 1, 1, 1 }, .begin = 0, .end = 8192 * k * 2 };
+     try std.testing.expectEqual(@as(u64, 0), try tensorBytes("mtp.layers.0.self_attn.q_proj.weight", q, 2, 0, true));
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_round_graph_test.zig b/zig/src/families/flashnext/cuda_round_graph_test.zig
+index 981e9b906..e676765a6 100644
+--- a/zig/src/families/flashnext/cuda_round_graph_test.zig
++++ b/zig/src/families/flashnext/cuda_round_graph_test.zig
+@@ -7,7 +7,7 @@ const round = @import("cuda_round_graph.zig");
+ const parts = @import("cuda_batch_state.zig");
+ const ple = @import("cuda_ple.zig");
+ const collective = @import("cuda_collective.zig");
+-const dims = 2560;
++const dims = 2048;
+ 
+ const Fake = struct {
+     var capturing = false;
+diff --git a/zig/src/families/flashnext/cuda_seq_bytes.zig b/zig/src/families/flashnext/cuda_seq_bytes.zig
+index 323cb3bed..dc39e9ab7 100644
+--- a/zig/src/families/flashnext/cuda_seq_bytes.zig
++++ b/zig/src/families/flashnext/cuda_seq_bytes.zig
+@@ -65,21 +65,21 @@ test "a sequence's device bytes grow by the twelve attention layers' keys, value
+     }
+ }
+ 
+-test "a stream at 65,536 tokens: 1.84 GiB with the whole layer, 1.04 GiB with a rank's half of the heads" {
++test "a stream at 65,536 tokens: 1.54 GiB with the whole layer, 0.87 GiB with a rank's half of the heads" {
+     const cap = 65536;
+-    // 36 DeltaNet layers: 3 conv rows of 10,240 or 5,120 bf16 channels, 48 or 24 fp32 states of 128 x 128
+-    const full_linear: usize = 36 * (3 * 10240 * 2 + 48 * 128 * 128 * 4);
+-    const half_linear: usize = 36 * (3 * 5120 * 2 + 24 * 128 * 128 * 4);
+-    // 12 attention layers: 2 or 1 KV heads of 256 bf16 keys and values, 128 indexer keys, a pooled row a block of 4
+-    const full_attn: usize = 12 * (cap * (2 * 2 * 256 * 2 + 128 * 2) + cap / 4 * 128 * 2);
+-    const half_attn: usize = 12 * (cap * (2 * 1 * 256 * 2 + 128 * 2) + cap / 4 * 128 * 2);
+-    const tail: usize = 9 * 4 * 2560 * 2;
++    // 30 DeltaNet layers: 3 conv rows of 8,192 or 4,096 bf16 channels, 32 or 16 fp32 states of 128 x 128
++    const full_linear: usize = 30 * (3 * 8192 * 2 + 32 * 128 * 128 * 4);
++    const half_linear: usize = 30 * (3 * 4096 * 2 + 16 * 128 * 128 * 4);
++    // 10 attention layers: 2 or 1 KV heads of 256 bf16 keys and values, 128 indexer keys, a pooled row a block of 4
++    const full_attn: usize = 10 * (cap * (2 * 2 * 256 * 2 + 128 * 2) + cap / 4 * 128 * 2);
++    const half_attn: usize = 10 * (cap * (2 * 1 * 256 * 2 + 128 * 2) + cap / 4 * 128 * 2);
++    const tail: usize = 9 * 4 * 2048 * 2;
+     try std.testing.expectEqual(full_linear + full_attn + tail, seqBytes(cap, .full));
+     try std.testing.expectEqual(half_linear + half_attn + tail, seqBytes(cap, .half));
+-    try std.testing.expectEqual(@as(usize, 1_977_913_344), seqBytes(cap, .full));
+-    try std.testing.expectEqual(@as(usize, 1_114_877_952), seqBytes(cap, .half));
+-    try std.testing.expectEqual(@as(usize, 30720), convBytes(.half));
+-    try std.testing.expectEqual(@as(usize, 1_572_864), stateBytes(.half));
++    try std.testing.expectEqual(@as(usize, 1_616_429_056), seqBytes(cap, .full));
++    try std.testing.expectEqual(@as(usize, 913_145_856), seqBytes(cap, .half));
++    try std.testing.expectEqual(@as(usize, 24576), convBytes(.half));
++    try std.testing.expectEqual(@as(usize, 1_048_576), stateBytes(.half));
+     try std.testing.expectEqual(@as(usize, cap * 512), kvBytes(cap, .half));
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_sequence_completion_test.zig b/zig/src/families/flashnext/cuda_sequence_completion_test.zig
+index 90d1a1bcf..c274b73c4 100644
+--- a/zig/src/families/flashnext/cuda_sequence_completion_test.zig
++++ b/zig/src/families/flashnext/cuda_sequence_completion_test.zig
+@@ -89,7 +89,7 @@ test "Flash Next completion: allocation refusals drain fills before every constr
+     defer _ = cuda.memory.setAllocationLimit(old_limit) catch unreachable;
+     const before = cuda.usage(false);
+     // Cover failures inside each array and between arrays, including after the last pooled fill.
+-    for ([_]usize{ 1, 2, 35, 36, 37, 71, 72, 73, 83, 84, 85, 95, 96, 97, 107, 108, 109, 119, 120 }) |deny| {
++    for ([_]usize{ 1, 2, 29, 30, 31, 59, 60, 61, 69, 70, 71, 79, 80, 81, 89, 90, 91, 99, 100 }) |deny| {
+         var d = Fake.init(deny, 0);
+         var stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(325) };
+         var e: prompt.Engine = undefined;
+@@ -111,7 +111,7 @@ test "Flash Next completion: allocation refusals drain fills before every constr
+ }
+ 
+ test "Flash Next completion: failed asynchronous fill and an interrupted prefill both drain before release" {
+-    for ([_]usize{ 1, 37, 73, 121 }) |fail_fill| {
++    for ([_]usize{ 1, 31, 61, 101 }) |fail_fill| {
+         var d = Fake.init(0, fail_fill);
+         var stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(326) };
+         var e: prompt.Engine = undefined;
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index 63ec6b764..5a683172b 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -207,24 +207,24 @@ pub fn drop(gpa: std.mem.Allocator, stream: cuda.Stream, snap: *Snap) void {
+     gpa.destroy(snap);
+ }
+ 
+-test "a state's bytes: about 110 MiB of DeltaNet states and the n-gram tail, then 27 KiB a token" {
+-    try std.testing.expectEqual(@as(usize, 12 * (2 * 2 * 256 * 2 + 128 * 2)), bytes(1, false, .full) - bytes(0, false, .full));
++test "a state's bytes: about 62 MiB of DeltaNet states and the n-gram tail, then 22.5 KiB a token" {
++    try std.testing.expectEqual(@as(usize, 10 * (2 * 2 * 256 * 2 + 128 * 2)), bytes(1, false, .full) - bytes(0, false, .full));
+     // a complete block of 4 adds its pooled row
+-    try std.testing.expectEqual(@as(usize, 12 * (4 * (2 * 2 * 256 * 2 + 128 * 2) + 128 * 2)), bytes(4, false, .full) - bytes(0, false, .full));
++    try std.testing.expectEqual(@as(usize, 10 * (4 * (2 * 2 * 256 * 2 + 128 * 2) + 128 * 2)), bytes(4, false, .full) - bytes(0, false, .full));
+     // the head's cache is one more attention layer's rows
+-    try std.testing.expectEqual(@as(usize, 13 * (2 * 2 * 256 * 2 + 128 * 2)), bytes(1, true, .full) - bytes(0, true, .full));
+-    try std.testing.expect(bytes(0, false, .full) > 100 << 20 and bytes(0, false, .full) < 120 << 20);
++    try std.testing.expectEqual(@as(usize, 11 * (2 * 2 * 256 * 2 + 128 * 2)), bytes(1, true, .full) - bytes(0, true, .full));
++    try std.testing.expect(bytes(0, false, .full) > 55 << 20 and bytes(0, false, .full) < 70 << 20);
+ }
+ 
+ test "a state at a rank's half of the heads: half the conv windows, states and KV rows, the indexer and the head's whole" {
+     const h = Heads.half;
+-    try std.testing.expectEqual(@as(usize, 36 * (3 * 5120 * 2 + 24 * 128 * 128 * 4) + 9 * 4 * 2560 * 2), bytes(0, false, h));
+-    try std.testing.expectEqual(@as(usize, 12 * (2 * 256 * 2 + 128 * 2)), bytes(1, false, h) - bytes(0, false, h));
++    try std.testing.expectEqual(@as(usize, 30 * (3 * 4096 * 2 + 16 * 128 * 128 * 4) + 9 * 4 * 2048 * 2), bytes(0, false, h));
++    try std.testing.expectEqual(@as(usize, 10 * (2 * 256 * 2 + 128 * 2)), bytes(1, false, h) - bytes(0, false, h));
+     // the head's cache keeps its two KV heads beside the model's one
+-    try std.testing.expectEqual(@as(usize, 12 * (2 * 256 * 2 + 128 * 2) + (2 * 2 * 256 * 2 + 128 * 2)), bytes(1, true, h) - bytes(0, true, h));
++    try std.testing.expectEqual(@as(usize, 10 * (2 * 256 * 2 + 128 * 2) + (2 * 2 * 256 * 2 + 128 * 2)), bytes(1, true, h) - bytes(0, true, h));
+     const o = order(8, true, h);
+-    try std.testing.expectEqual(@as(usize, 3 * 5120 * 2), o.p[0].n);
+-    try std.testing.expectEqual(@as(usize, 24 * 128 * 128 * 4), o.p[1].n);
++    try std.testing.expectEqual(@as(usize, 3 * 4096 * 2), o.p[0].n);
++    try std.testing.expectEqual(@as(usize, 16 * 128 * 128 * 4), o.p[1].n);
+     for (o.p[2..4]) |p| try std.testing.expectEqual(@as(usize, 512), p.row);
+     for (o.p[7..9]) |p| try std.testing.expectEqual(@as(usize, 1024), p.row);
+     var sum: usize = 0;
+diff --git a/zig/src/families/flashnext/cuda_split_lane_test.zig b/zig/src/families/flashnext/cuda_split_lane_test.zig
+index 327bac9ec..fcb8a83c6 100644
+--- a/zig/src/families/flashnext/cuda_split_lane_test.zig
++++ b/zig/src/families/flashnext/cuda_split_lane_test.zig
+@@ -193,7 +193,7 @@ test "split out lane gathers full BF16 inputs and disjoint FP32 outputs without
+         const q = calls[1 + copies / 2];
+         try std.testing.expectEqual(qmmf_id, q.f);
+         try std.testing.expectEqual(@as(i64, @intCast(if (one) r.s.rank_gather else r.s.rank_input)), q.a[0]);
+-        try std.testing.expectEqual(@as(i64, 1280 * 1_000_000 + 6144), q.a[4]);
++        try std.testing.expectEqual(@as(i64, 1024 * 1_000_000 + 4096), q.a[4]);
+         try std.testing.expectEqual(@as(i64, out_k), q.a[5]);
+         const at = calls.len - 1 - copies / 2;
+         try std.testing.expectEqual(Call{ .kind = .gather, .a = .{ @intCast(r.s.rank_output), @intCast(if (one) part_at else r.s.rank_result), @intCast(n * dims / 2), @backingInt(nccl.DataType.f32), 0, 0 } }, calls[at]);
+diff --git a/zig/src/families/flashnext/cuda_tile_kernels.zig b/zig/src/families/flashnext/cuda_tile_kernels.zig
+index 4ebebc610..3a48eee5a 100644
+--- a/zig/src/families/flashnext/cuda_tile_kernels.zig
++++ b/zig/src/families/flashnext/cuda_tile_kernels.zig
+@@ -26,7 +26,7 @@ pub fn hcnDownSmem(mt: usize) u32 {
+     return @intCast(3 * 16 * mt * 128 + 16 * mt * 8 * 4);
+ }
+ 
+-/// hcn::UpShape's shared bytes at K = 320: the act rows (later the terms), the streams' columns and the rows' scales.
++/// hcn::UpShape's shared bytes at K = 256 (max(A=512, PARTS=640) = 640): terms/act, streams' columns and scales.
+ pub fn hcnUpSmem(mt: usize) u32 {
+     return @intCast(16 * mt * (640 + 256 + 16));
+ }
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index bd5171946..966a27cc9 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -99,7 +99,7 @@ pub fn nativeFused(hc_w: HcW) bool {
+     const up = hc_w.up.native orelse return false;
+     return down.mode == .bf16 and up.mode == .bf16 and down.scale == 1.0 and up.scale == 1.0 and streams == 4 and
+         dims % 64 == 0 and down.k == wide and down.n == hc_w.n_down and down.n <= 336 and down.n % 2 == 0 and
+-        up.k == low and low == 320 and up.n == wide;
++        up.k == low and low == 256 and up.n == wide;
+ }
+ 
+ /// The down tile (16 * mt rows a CTA, two CTAs a row tile) whose CTAs take the fewest waves over `sms` times mt.
+diff --git a/zig/src/families/flashnext/cuda_widths.zig b/zig/src/families/flashnext/cuda_widths.zig
+index 856f91a5f..c3faae55e 100644
+--- a/zig/src/families/flashnext/cuda_widths.zig
++++ b/zig/src/families/flashnext/cuda_widths.zig
+@@ -17,10 +17,10 @@ pub const Widths = struct {
+     }
+ };
+ 
+-/// The shape the cuda_prompt_wt.zig constants hold: top-10 routing and a 640-wide shared expert.
++/// The shape the cuda_prompt_wt.zig constants hold: top-8 routing and a 512-wide shared expert.
+ pub const default: Widths = .{ .top_k = wt.slots - 1, .shared = wt.moe_w };
+ 
+-/// Every shape the CUDA path serves: the default, and top-5 routing with a 1280-wide shared expert.
++/// Every shape the CUDA path serves: the default, and top-5 routing with a 1024-wide shared expert.
+ pub const supported = [_]Widths{ default, .{ .top_k = 5, .shared = 2 * wt.moe_w } };
+ 
+ /// A selection's result: the supported shape, or the name of the config field that has no supported value.
+@@ -62,26 +62,26 @@ pub fn capturedServes(w: Widths) bool {
+     return w.isDefault();
+ }
+ 
+-test "the default shape is the constants' and a top-5 checkpoint selects a 1280-wide shared expert" {
+-    try std.testing.expectEqual(@as(usize, 11), default.slots());
+-    try std.testing.expectEqual(Selected{ .widths = default }, select(10, 640, 0));
+-    const five = select(5, 1280, 0).widths;
+-    try std.testing.expectEqual(Widths{ .top_k = 5, .shared = 1280 }, five);
++test "the default shape is the constants' and a top-5 checkpoint selects a 1024-wide shared expert" {
++    try std.testing.expectEqual(@as(usize, 9), default.slots());
++    try std.testing.expectEqual(Selected{ .widths = default }, select(8, 512, 0));
++    const five = select(5, 1024, 0).widths;
++    try std.testing.expectEqual(Widths{ .top_k = 5, .shared = 1024 }, five);
+     try std.testing.expectEqual(@as(usize, 6), five.slots());
+     try std.testing.expect(!five.isDefault());
+-    try std.testing.expectEqual(Selected{ .widths = default }, select(10, 640 + 64, 64));
++    try std.testing.expectEqual(Selected{ .widths = default }, select(8, 512 + 64, 64));
+ }
+ 
+ test "a width outside the supported list is refused by its field's name" {
+     const Case = struct { top_k: ?i64, shared: ?i64, field: []const u8 };
+     for ([_]Case{
+-        .{ .top_k = 7, .shared = 640, .field = "num_experts_per_tok" },
+-        .{ .top_k = null, .shared = 640, .field = "num_experts_per_tok" },
+-        .{ .top_k = 5, .shared = 640, .field = "shared_expert_intermediate_size" },
+-        .{ .top_k = 10, .shared = 1280, .field = "shared_expert_intermediate_size" },
++        .{ .top_k = 7, .shared = 512, .field = "num_experts_per_tok" },
++        .{ .top_k = null, .shared = 512, .field = "num_experts_per_tok" },
++        .{ .top_k = 5, .shared = 512, .field = "shared_expert_intermediate_size" },
++        .{ .top_k = 8, .shared = 1024, .field = "shared_expert_intermediate_size" },
+         .{ .top_k = 5, .shared = null, .field = "shared_expert_intermediate_size" },
+     }) |c| try std.testing.expectEqualStrings(c.field, select(c.top_k, c.shared, 0).field);
+-    try std.testing.expect(sharedSupported(640) and sharedSupported(1280));
++    try std.testing.expect(sharedSupported(512) and sharedSupported(1024));
+     try std.testing.expect(!sharedSupported(960) and !sharedSupported(704));
+ }
+ 
+@@ -90,20 +90,20 @@ test "a learned count outside the pocket's rule is refused by its field, never s
+     try std.testing.expect(!learnedOk(-32) and !learnedOk(40) and !learnedOk(160));
+     for ([_]i64{ std.math.maxInt(i64), std.math.minInt(i64), 129, 40 }) |learned| {
+         try std.testing.expect(!learnedOk(learned));
+-        try std.testing.expectEqualStrings(learned_key, select(10, 640, learned).field);
+-        try std.testing.expectEqualStrings(learned_key, select(5, 1280, learned).field);
++        try std.testing.expectEqualStrings(learned_key, select(8, 512, learned).field);
++        try std.testing.expectEqualStrings(learned_key, select(5, 1024, learned).field);
+     }
+     // a count inside the rule still selects the taught width it describes
+-    try std.testing.expectEqual(default, select(10, 704, 64).widths);
++    try std.testing.expectEqual(default, select(8, 576, 64).widths);
+ }
+ 
+ test "the MTP layer routes at the main layers' top-k with its own shared width, and another width is refused" {
+-    const five: Widths = .{ .top_k = 5, .shared = 1280 };
+-    try std.testing.expectEqual(Widths{ .top_k = 5, .shared = 640 }, mtp(five, 640).?);
+-    try std.testing.expectEqual(five, mtp(five, 1280).?);
+-    try std.testing.expectEqual(default, mtp(default, 640).?);
++    const five: Widths = .{ .top_k = 5, .shared = 1024 };
++    try std.testing.expectEqual(Widths{ .top_k = 5, .shared = 512 }, mtp(five, 512).?);
++    try std.testing.expectEqual(five, mtp(five, 1024).?);
++    try std.testing.expectEqual(default, mtp(default, 512).?);
+     try std.testing.expectEqual(@as(?Widths, null), mtp(five, 960));
+-    try std.testing.expectEqual(@as(?Widths, null), mtp(default, 1280));
++    try std.testing.expectEqual(@as(?Widths, null), mtp(default, 1024));
+ }
+ 
+ test "a captured kernel set serves the default shape only" {
+@@ -116,7 +116,7 @@ test "the scratch is sized by the shape: a wider shared expert's three buffers,
+     const cap = 64;
+     const base = Scratch.bytes(cap, .{ .slots = default.slots(), .shared = default.shared });
+     try std.testing.expectEqual(Scratch.bytes(cap, .{}), base);
+-    try std.testing.expectEqual(base + cap * (1280 - 640) * 2 * 3, Scratch.bytes(cap, .{ .slots = default.slots(), .shared = 1280 }));
++    try std.testing.expectEqual(base + cap * (1024 - 512) * 2 * 3, Scratch.bytes(cap, .{ .slots = default.slots(), .shared = 1024 }));
+     try std.testing.expect(Scratch.bytes(cap, .{ .slots = supported[1].slots(), .shared = default.shared }) < base);
+ }
+ 
+diff --git a/zig/src/families/flashnext/hybrid_sources.zig b/zig/src/families/flashnext/hybrid_sources.zig
+index 12f9f96f2..fd316afdf 100644
+--- a/zig/src/families/flashnext/hybrid_sources.zig
++++ b/zig/src/families/flashnext/hybrid_sources.zig
+@@ -38,7 +38,7 @@ pub const Gdn = struct {
+         var arena: std.heap.ArenaAllocator = .init(a);
+         defer arena.deinit();
+         const mem = arena.allocator();
+-        var text = try once(mem, source, "constexpr int NK = 16, NV = 48, DK = 128, DV = 128, TAPS = 4;", "constexpr int DK = 128, DV = 128, TAPS = 4;");
++        var text = try once(mem, source, "constexpr int NK = 16, NV = 32, DK = 128, DV = 128, TAPS = 4;", "constexpr int DK = 128, DV = 128, TAPS = 4;");
+         text = try once(mem, text, "flashnext_gdn_chain(", "qwen4_gdn_chain(");
+         text = try once(mem, text, "using tf_common::sigmoidf_;", "static __device__ __forceinline__ float sigmoidf_(float x) { const float e = expf(-fabsf(x)); return (x < 0 ? e : 1.0f) / (1.0f + e); }\nstatic __device__ __forceinline__ float siluf_(float x) { const float e = expf(-fabsf(x)); return (x < 0 ? x * e : x) / (1.0f + e); }");
+         text = try once(mem, text, "const __nv_bfloat16* __restrict__ cw,", "const void* __restrict__ cw,");
+diff --git a/zig/src/native/disk_identity.zig b/zig/src/native/disk_identity.zig
+index df5ce93d7..a4ac34a15 100644
+--- a/zig/src/native/disk_identity.zig
++++ b/zig/src/native/disk_identity.zig
+@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
+ pub const tfq3_table_bytes = 10816;
+ 
+ /// Prompt-file bytes, config/index bytes and stamps of every indexed or top-level safetensors shard.
+-const prompt_files = [_][]const u8{ "tokenizer.json", "tokenizer_config.json", "tokenizer.model", "chat_template.jinja", "chat_template.json" };
++const prompt_files = [_][]const u8{ "tokenizer.json", "tokenizer_config.json", "tokenizer.model", "chat_template.jinja", "chat_template.json", "tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json", "tokenizer-compat/chat_template.jinja", "tokenizer-compat/vocab.json", "tokenizer-compat/merges.txt" };
+ 
+ /// The tokenizer's and template's bytes: missing optional files leave no entry.
+ pub fn promptFiles(h: anytype, a: Allocator, io: std.Io, dir: []const u8) !void {
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 945490b5c..78ef785d6 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -149,7 +149,7 @@ pub const HfText = struct {
+             problem.* = try std.fmt.allocPrint(pa, "invalid checkpoint EOS ({s})", .{@errorName(e)});
+             return error.Load;
+         };
+-        try t.readPostProcessor(io, a, dir);
++        try t.readPostProcessor(io, a, read);
+         if (t.source.len > 0) {
+             var diag: template.Diag = .{};
+             defer if (diag.msg.len > 0) gpa.free(diag.msg);
+@@ -170,13 +170,15 @@ pub const HfText = struct {
+         t.gpa.destroy(t);
+     }
+ 
+-    /// chat_template.jinja, else chat_template.json, else tokenizer_config.json's (named: "default", and "tool_use").
++    /// chat_template.jinja, else tokenizer-compat/chat_template.jinja, else chat_template.json, else tokenizer_config.json's.
+     fn readTemplates(t: *HfText, io: std.Io, a: Allocator, dir: []const u8, config: std.json.Value) !void {
+-        const jinja = try std.fs.path.join(a, &.{ dir, "chat_template.jinja" });
+-        if (std.Io.Dir.cwd().readFileAlloc(io, jinja, a, .limited(16 << 20))) |s| {
+-            t.source = s;
+-            return;
+-        } else |_| {}
++        for ([_][]const []const u8{ &.{ dir, "chat_template.jinja" }, &.{ dir, "tokenizer-compat", "chat_template.jinja" } }) |parts| {
++            const jinja = try std.fs.path.join(a, parts);
++            if (std.Io.Dir.cwd().readFileAlloc(io, jinja, a, .limited(16 << 20))) |s| {
++                t.source = s;
++                return;
++            } else |_| {}
++        }
+         const sidecar = readJson(io, a, dir, "chat_template.json");
+         if (sidecar == .object) if (sidecar.object.get("chat_template")) |s| if (s == .string) {
+             t.source = s.string;
+diff --git a/zig/src/server/hf_text_files.zig b/zig/src/server/hf_text_files.zig
+index 572612a9c..913c166a7 100644
+--- a/zig/src/server/hf_text_files.zig
++++ b/zig/src/server/hf_text_files.zig
+@@ -21,14 +21,18 @@ pub fn readEosJson(io: std.Io, a: Allocator, dir: []const u8, name: []const u8,
+     return doc;
+ }
+ 
+-/// The checkpoint's tokenizer.json, else the tokenizer/ folder a pipeline keeps it in; `path` names what was read.
++/// The checkpoint's tokenizer.json, else tokenizer/ or tokenizer-compat/; `path` names what was read.
+ pub fn openTokenizer(io: std.Io, a: Allocator, gpa: Allocator, dir: []const u8, path: *[]const u8) !tokenizer.Tokenizer {
+     path.* = dir;
+     return tokenizer.loadTokenizer(io, gpa, dir) catch |e| {
+         if (e != error.FileNotFound) return e;
+         // the join lives in the caller's arena, so the fallback costs no allocation of its own
+         path.* = try std.fs.path.join(a, &.{ dir, "tokenizer" });
+-        return tokenizer.loadTokenizer(io, gpa, path.*);
++        return tokenizer.loadTokenizer(io, gpa, path.*) catch |e2| {
++            if (e2 != error.FileNotFound) return e2;
++            path.* = try std.fs.path.join(a, &.{ dir, "tokenizer-compat" });
++            return tokenizer.loadTokenizer(io, gpa, path.*);
++        };
+     };
+ }
+ 
+@@ -96,5 +100,21 @@ test "tokenizer.json: neither place has it, so the loader's own error is the ans
+     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+     var path: []const u8 = "";
+     try std.testing.expectError(error.FileNotFound, openTokenizer(io, a, std.testing.allocator, dir, &path));
+-    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer" }), path);
++    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer-compat" }), path);
++}
++
++test "tokenizer.json: a folder holding only tokenizer-compat/ is opened there and `path` names that join" {
++    const io = std.testing.io;
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.createDirPath(io, "tokenizer-compat");
++    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = mini });
++    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
++    var path: []const u8 = "";
++    var t = try openTokenizer(io, a, std.testing.allocator, dir, &path);
++    defer t.deinit();
++    try std.testing.expectEqualStrings(try std.fs.path.join(a, &.{ dir, "tokenizer-compat" }), path);
+ }
+diff --git a/zig/src/server/witness_parts.zig b/zig/src/server/witness_parts.zig
+index 403d6f332..cd8ee7382 100644
+--- a/zig/src/server/witness_parts.zig
++++ b/zig/src/server/witness_parts.zig
+@@ -46,7 +46,7 @@ pub const Binary = struct {
+ };
+ 
+ /// Every file a checkpoint's text load may read (tokenizer, template, special tokens, EOS); absent ones count too.
+-pub const text_files = [_][]const u8{ "config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "special_tokens_map.json", "chat_template.jinja", "chat_template.json", "tokenizer.model", "vocab.json", "merges.txt", "joint_head_config.json" };
++pub const text_files = [_][]const u8{ "config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "special_tokens_map.json", "chat_template.jinja", "chat_template.json", "tokenizer.model", "vocab.json", "merges.txt", "joint_head_config.json", "tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json", "tokenizer-compat/chat_template.jinja", "tokenizer-compat/vocab.json", "tokenizer-compat/merges.txt" };
+ 
+ /// The text files' stamps from before the load reads them; `digest` hashes them later only if no stamp moved.
+ pub const Text = struct {
+diff --git a/zig/tests/cuda/contract_flashnext_glue_test.zig b/zig/tests/cuda/contract_flashnext_glue_test.zig
+index 7ac2f3e5d..4c2e425e4 100644
+--- a/zig/tests/cuda/contract_flashnext_glue_test.zig
++++ b/zig/tests/cuda/contract_flashnext_glue_test.zig
+@@ -80,14 +80,14 @@ const lay = @import("flashnext_gdn_heads.zig");
+ const heads = @import("contract_flashnext_heads.zig");
+ 
+ test "a rank's DeltaNet heads keep the design's rows of the full layout, and the two ranks cover it once" {
+-    const want = [_][2]usize{ .{ 0, 1024 }, .{ 2048, 1024 }, .{ 4096, 3072 }, .{ 10240, 3072 }, .{ 16384, 24 }, .{ 16432, 24 } };
+-    const step = [_]usize{ 1024, 1024, 3072, 3072, 24, 24 };
++    const want = [_][2]usize{ .{ 0, 1024 }, .{ 2048, 1024 }, .{ 4096, 2048 }, .{ 8192, 2048 }, .{ 12288, 16 }, .{ 12320, 16 } };
++    const step = [_]usize{ 1024, 1024, 2048, 2048, 16, 16 };
+     for (0..2) |r| {
+         const cs = lay.cuts(.proj, .half, r);
+         try std.testing.expectEqual(want.len, cs.slice().len);
+         for (cs.slice(), want, step) |got, w, s| try std.testing.expectEqual(lay.Cut{ .from = w[0] + s * r, .len = w[1] }, got);
+     }
+-    try std.testing.expectEqual(@as(usize, 8240), lay.width(.proj, .half));
++    try std.testing.expectEqual(@as(usize, 6176), lay.width(.proj, .half));
+     for (std.enums.values(lay.Part)) |part| {
+         const n = lay.width(part, .full);
+         const seen = try std.testing.allocator.alloc(u8, n);
+diff --git a/zig/tests/cuda/contract_fn_pages_media.zig b/zig/tests/cuda/contract_fn_pages_media.zig
+index 0f8c31f04..156458d16 100644
+--- a/zig/tests/cuda/contract_fn_pages_media.zig
++++ b/zig/tests/cuda/contract_fn_pages_media.zig
+@@ -108,7 +108,7 @@ test "paged media contract: production wrappers select both media symbols with f
+             try std.testing.expectEqual(@as(i32, @intCast(p.src.len)), Capture.n[i]);
+             try std.testing.expectEqual(p.delta, Capture.delta[i]);
+         }
+-        try std.testing.expectEqual([7]u32{ 16, 31, 1, 256, 1, 1, 0 }, Capture.configs[0]);
++        try std.testing.expectEqual([7]u32{ 16, 23, 1, 256, 1, 1, 0 }, Capture.configs[0]);
+         try std.testing.expectEqual([7]u32{ 6, 1, 1, 128, 1, 1, 0 }, Capture.configs[1]);
+     }
+ }
+-- 
+2.43.0
+
