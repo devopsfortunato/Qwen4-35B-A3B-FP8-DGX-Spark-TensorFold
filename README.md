@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/benchmarks-r5.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8 (R5)" width="760">
+  <img src="docs/benchmarks.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8" width="760">
 </p>
 
 Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, commit `3d0b1b50`) plus `patches/0001`–`0011` in NVIDIA's PyTorch container, with structured output and tool calling (`libtfgrammar.so`).
