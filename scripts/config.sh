@@ -136,10 +136,10 @@ THINKING_BUDGET="${THINKING_BUDGET:-}"
 THINKING_RESERVE="${THINKING_RESERVE:-}"
 LOOP_GUARD="${LOOP_GUARD:-0}"
 TOOL_THINK_CLOSE="${TOOL_THINK_CLOSE:-0}"
-# Explicit 8 GiB prompt cache cap (~600k FP8 tokens) + 8 GiB OS reserve keeps 4 x 1M FP8 streams + weights + cache
-# at <=100.3 GiB on a 121.6 GiB Spark (21+ GiB headroom under heavy multi-stream cold prefill), while still keeping
-# prompt caching active on busier hosts. Override via PROMPT_CACHE_GIB / TENSORFOLD_MEMORY_RESERVE_GIB if desired.
-PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-8}"
+# Explicit 12 GiB prompt cache cap (~900k FP8 tokens) + 8 GiB OS reserve keeps 4 x 1M FP8 streams + weights + cache
+# at <=104.3 GiB (112.3 GiB incl. reserve) on a 121.6 GiB Spark, leaving strong headroom while keeping parallel
+# multi-session prefix caching hot. Override via PROMPT_CACHE_GIB / TENSORFOLD_MEMORY_RESERVE_GIB if desired.
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-12}"
 # generation_config.json: do_sample=true, temperature=1.0, top_p=0.95, top_k=20.
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-0.95}"

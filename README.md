@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/benchmarks-latest.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8" width="760">
+  <img src="docs/benchmarks-12g.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8" width="760">
 </p>
 
 Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, commit `3d0b1b50`) plus `patches/0001`–`0011` in NVIDIA's PyTorch container, with structured output and tool calling (`libtfgrammar.so`).
@@ -22,7 +22,7 @@ Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** on 
   - One pass drafts a block of 7 tokens (`block_size=8`: 1 anchor + 7 proposals) from target hidden states at layers `[19, 23, 27, 31, 35]` with a rank-256 top-16 candidate selector and a 2,048-token sliding window.
   - Patches `0004` + `0008` + `0010` + `0011` run it natively in the engine (`--drafter /models/draft`) with per-stream CUDA graph replay and `config.is_causal` attention masking. The target verifies every draft, so outputs match `--no-drafts`.
 - **Default serving config:**
-  - **1,048,576** tokens per stream (`CONTEXT=1048576`), **`PARALLEL=4`** concurrent streams (`13.64 GiB` each with `KV_DTYPE=fp8`, `54.56 GiB` total), **`PROMPT_CACHE_GIB=8`** (`~600k` cached FP8 tokens), **`TENSORFOLD_MEMORY_RESERVE_GIB=8`** (component estimate `37.72 + 54.56 + 8.0 = 100.28 GiB` on a `121.6 GiB` Spark; `KV_DTYPE=bf16` exact option supported with `PARALLEL=2`), and DFlash2 drafting (`DRAFTS=1`, `DRAFTER=dflash2`).
+  - **1,048,576** tokens per stream (`CONTEXT=1048576`), **`PARALLEL=4`** concurrent streams (`13.64 GiB` each with `KV_DTYPE=fp8`, `54.56 GiB` total), **`PROMPT_CACHE_GIB=12`** (`~900k` cached FP8 tokens), **`TENSORFOLD_MEMORY_RESERVE_GIB=8`** (component estimate `37.72 + 54.56 + 12.0 = 104.28 GiB`, `112.28 GiB` incl. reserve on a `121.6 GiB` Spark; `KV_DTYPE=bf16` exact option supported with `PARALLEL=2`), and DFlash2 drafting (`DRAFTS=1`, `DRAFTER=dflash2`).
   - SSD n-gram streaming: exports `TF_FLASHNEXT_PLE_IO=pread` and `TF_FLASHNEXT_WARM_AHEAD=1` by default so the FP8 PLE n-gram table streams from NVMe SSD via positional `pread`.
   - Card sampling defaults: `TEMPERATURE=1.0`, `TOP_P=0.95`, `TOP_K=20`, `MAX_TOKENS=32768`.
   - Structured output (`response_format`) and required `tool_choice` via `libtfgrammar.so` (xgrammar `v0.2.8`, using `tokenizer-compat/tokenizer.json`).
@@ -108,7 +108,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `CONTEXT` | `1048576` | prompt + reply window per stream (up to `1048576`) |
 | `PARALLEL` | `4` | concurrent request slots (`13.64 GiB` each at `1M` `fp8` KV) |
 | `KV_DTYPE` | `fp8` | target KV cache: `fp8` or `bf16` (exact; use `PARALLEL=2` at `1M`) |
-| `PROMPT_CACHE_GIB` | `8` | device prompt-cache cap in GiB (`~600k` FP8 tokens; `0` disables) |
+| `PROMPT_CACHE_GIB` | `12` | device prompt-cache cap in GiB (`~900k` FP8 tokens; `0` disables) |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `8` | unified memory held in reserve for the OS |
 | `DRAFTS` | `1` | `1`: draft with `DRAFTER`; `0`: `--no-drafts` |
 | `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`) |
