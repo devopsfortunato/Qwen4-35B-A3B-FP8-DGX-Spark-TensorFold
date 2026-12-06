@@ -1,0 +1,712 @@
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index bd818c0c..65505f20 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -83,7 +83,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
+     .{ .name = "route_rows", .flags = glue }, // ours: router logits and softmax top-k rows (cuda/route_rows.zig)
+     .{ .name = "flashnext_hc", .flags = glue }, // ours: Flash Next's hyper-connection and n-gram glue
+-    .{ .name = "flashnext_attn", .flags = glue }, // ours: Flash Next's attention glue and its indexer's pooling and scores
++    .{ .name = "flashnext_attn", .flags = glue, .native_fp = true }, // ours: Flash Next's attention glue and its indexer's pooling and scores
+     .{ .name = "experts3", .flags = &.{"-O3"} }, // ours: 3-bit experts on experts.cu's steps, nibble words from planes
+     .{ .name = "experts3_prefill", .flags = &.{"-O3"} },
+     .{ .name = "moe", .flags = &.{"-O3"} }, // cuda/moe.py: softmax top-k routing with a sigmoid-gated shared expert
+@@ -295,7 +295,7 @@ test "profile: arch-specific kernels take sm_<n>a from sm_120 on, others plain,
+ }
+ 
+ test "native_fp units: exactly fp8_experts, qmmf and prompt16 (without the flag native-fp only skips)" {
+-    const want = [_][]const u8{ "fp8_experts", "qmmf", "prompt16" };
++    const want = [_][]const u8{ "fp8_experts", "qmmf", "prompt16", "flashnext_attn" };
+     var seen: usize = 0;
+     for (kernels) |k| {
+         if (!k.native_fp) continue;
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 0a2af2e9..ce475f2a 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -82,20 +82,21 @@ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsign
+     if (d == 0) *reinterpret_cast<uint4*>(KC + slot * KS + HD) = make_uint4(static_cast<unsigned>(ek) << 23, static_cast<unsigned>(ev) << 23, 0u, 0u);
+ }
+ 
+-// Eight e4m3 codes (two words of a row) times s as eight bf16 (one 16-byte store): every product is a bf16 value, so the
+-// widening through half and fp32 is exact.
++// Eight e4m3 codes (two words of a row) times power-of-two s (or 0) as eight bf16 (one 16-byte store).
++// s = 2^(ek - 127) (or 0 for absent keys) has zero low 16 bits, so bf16x2 multiply after E4M3->bf16x2 is exact.
++__device__ __forceinline__ uint32_t kv8_widen2(uint32_t h, uint32_t s2) {
++#if TF_FP_NATIVE
++    const uint32_t b = tf_common::e4m3x2(h);
++#else
++    const uint32_t b = tf_common::fp8pair(h);
++#endif
++    return tf_common::mul2(b, s2);
++}
++
+ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, float s) {
+-    const __nv_fp8x2_storage_t* p0 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w0);
+-    const __nv_fp8x2_storage_t* p1 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w1);
+-    uint4 r;
+-    uint32_t* out = reinterpret_cast<uint32_t*>(&r);
+-#pragma unroll
+-    for (int i = 0; i < 4; ++i) {
+-        const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(i < 2 ? p0[i] : p1[i - 2], __NV_E4M3)));
+-        const __nv_bfloat162 b = __floats2bfloat162_rn(__fmul_rn(f.x, s), __fmul_rn(f.y, s));
+-        out[i] = *reinterpret_cast<const uint32_t*>(&b);
+-    }
+-    return r;
++    const uint32_t sb = __float_as_uint(s) >> 16;
++    const uint32_t s2 = sb | (sb << 16);
++    return make_uint4(kv8_widen2(w0, s2), kv8_widen2(w0 >> 16, s2), kv8_widen2(w1, s2), kv8_widen2(w1 >> 16, s2));
+ }
+ 
+ }  // namespace fn_attn
+@@ -744,6 +745,13 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
+ template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16* __restrict__, const __nv_bfloat16* __restrict__,
+     const int* __restrict__, float* __restrict__, int, int, int, int);
+ 
++// Tensor-Core BF16 HMMA QSA indexer scores for contiguous prefill (rows >= 16, HI=4, DI=128).
++extern "C" __global__ void __launch_bounds__(128, 3)
++    fn_qsa_scores_hmma(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
++                       const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
++    qsa_tile::scores_hmma_body(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows);
++}
++
+ // qsa_tile::scores<8, 4> through a stream's page table: POOLED is its arena's slot in page 0, the same sums.
+ extern "C" __global__ void __launch_bounds__(256)
+     fn_qsa_scores_paged(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
+diff --git a/zig/kernels/cuda/flashnext_hc.cu b/zig/kernels/cuda/flashnext_hc.cu
+index 0986845d..75a6e0d7 100644
+--- a/zig/kernels/cuda/flashnext_hc.cu
++++ b/zig/kernels/cuda/flashnext_hc.cu
+@@ -69,6 +69,7 @@ __device__ __forceinline__ void hc_writeback(const __nv_bfloat16* H, __nv_bfloat
+     float branch = 0.0f;
+     if constexpr (MODE == 4) {
+         float acc = BR[static_cast<long long>(r) * D + d];
++        if (WORLD == 1) acc = __fadd_rn(acc, 0.0f);
+         for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
+         branch = rbf(acc);
+     } else if constexpr (MODE == 2) {
+@@ -132,6 +133,7 @@ __device__ __forceinline__ void hc_writeback_norm(const __nv_bfloat16* H, __nv_b
+         float branch = 0.0f;
+         if constexpr (MODE == 4) {
+             float acc = BR[static_cast<long long>(r) * D + d];
++            if (WORLD == 1) acc = __fadd_rn(acc, 0.0f);
+             for (int k = 1; k < WORLD; ++k) acc = __fadd_rn(acc, BR[k * RS + static_cast<long long>(r) * D + d]);
+             branch = rbf(acc);
+         } else if constexpr (MODE == 2) {
+diff --git a/zig/kernels/cuda/flashnext_hcn.cu b/zig/kernels/cuda/flashnext_hcn.cu
+index 8ed943bc..0b2f93ca 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cu
++++ b/zig/kernels/cuda/flashnext_hcn.cu
+@@ -13,6 +13,14 @@ HCN_DOWN(fn_hcn_down2, 2)
+ HCN_DOWN(fn_hcn_down3, 3)
+ HCN_DOWN(fn_hcn_down4, 4)
+ 
++extern "C" __global__ void __launch_bounds__(hcn::DN_ONE_THREADS) fn_hcn_down_one2(
++    const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS, const float* __restrict__ SCALE,
++    const uint2* __restrict__ W, float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS,
++    float eps) {
++    hcn::down_body<2, 3, false, true>(H, PSS, SCALE, W, PART, M, N, K, SK, D, NC, SS, eps);
++}
++
++
+ extern "C" __global__ void __launch_bounds__(256) fn_hcn_up3(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+                                                              const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                                              const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+diff --git a/zig/kernels/cuda/flashnext_hcn.cuh b/zig/kernels/cuda/flashnext_hcn.cuh
+index 6f432c49..ced79d3a 100644
+--- a/zig/kernels/cuda/flashnext_hcn.cuh
++++ b/zig/kernels/cuda/flashnext_hcn.cuh
+@@ -22,9 +22,10 @@ __device__ __forceinline__ float rinv_of(const float* __restrict__ pss, long lon
+ }
+ 
+ // down: [rows, K] normed streams x [N <= 336, K] bf16 weights -> fp32 [rows, N]; 16 MT rows a CTA
+-constexpr int DN_THREADS = 224;  // 7 warps, three n8 tiles each: columns [0, 160) and [160, 336)
+-constexpr int DN_SPLIT = 20;     // n8 tiles of the first column tile
+-constexpr int DN_SS = 8;         // streams at most
++constexpr int DN_THREADS = 224;      // 7 warps, three n8 tiles each: columns [0, 160) and [160, 336)
++constexpr int DN_ONE_THREADS = 352;  // 11 warps, three n8 tiles each: all columns [0, 264) in one CTA
++constexpr int DN_SPLIT = 20;         // n8 tiles of the first column tile
++constexpr int DN_SS = 8;             // streams at most
+ 
+ template <int MT, int STAGES>
+ struct DnShape {
+@@ -34,35 +35,37 @@ struct DnShape {
+ };
+ 
+ // RZ rounds the normed rows toward zero: the kernel contract's planted control, never an engine kernel
+-template <int MT, int STAGES, bool RZ = false>
++template <int MT, int STAGES, bool RZ = false, bool SINGLE = false>
+ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                           const float* __restrict__ SCALE, const uint2* __restrict__ W,
+                                           float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS,
+                                           float eps) {
+     using S = DnShape<MT, STAGES>;
+     constexpr int BM = S::BM;
++    constexpr int THREADS = SINGLE ? DN_ONE_THREADS : DN_THREADS;
+     extern __shared__ __align__(128) unsigned char buf[];
+     float* rinv_s = reinterpret_cast<float*>(buf + STAGES * S::STAGE);
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
+     const int KG = K / 64, per = KG / SK;
+-    const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
++    const int ct = SINGLE ? 0 : (blockIdx.x & 1);
++    const int m0 = (SINGLE ? blockIdx.x : (blockIdx.x >> 1)) * BM;
+ 
+-    for (int i = tid; i < BM * SS; i += DN_THREADS)
++    for (int i = tid; i < BM * SS; i += THREADS)
+         rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
+ 
+     const uint2* wp[3];
+     bool valid[3];
+ #pragma unroll
+     for (int j = 0; j < 3; ++j) {
+-        const int n8 = ct * DN_SPLIT + warp * 3 + j;
+-        valid[j] = n8 * 8 < N && (ct == 1 || n8 < DN_SPLIT);
++        const int n8 = (SINGLE ? 0 : ct * DN_SPLIT) + warp * 3 + j;
++        valid[j] = SINGLE ? (n8 * 8 < N) : (n8 * 8 < N && (ct == 1 || n8 < DN_SPLIT));
+         wp[j] = W + static_cast<size_t>(n8 >> 3) * KG * 1024 + (n8 & 7) * 128 + lane;
+     }
+ 
+     auto stage = [&](int s) { return buf + s * S::STAGE; };
+     auto load = [&](int s, int g) {
+         unsigned char* p = stage(s);
+-        for (int c = tid; c < BM * 8; c += DN_THREADS) {
++        for (int c = tid; c < BM * 8; c += THREADS) {
+             const int r = c >> 3, ch = c & 7, row = min(m0 + r, M - 1);
+             cp16z(p + r * 128 + swz<8>(r, ch) * 16, H + static_cast<size_t>(row) * K + g * 64 + ch * 8, m0 + r < M);
+         }
+@@ -101,7 +104,7 @@ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, c
+         {
+             // x = bf16(h * rinv[row, stream] * scale[k]) as fn_hc_normalize2 rounds it, in place
+             const int s_id = (it * 64) / D;
+-            for (int c = tid; c < BM * 8; c += DN_THREADS) {
++            for (int c = tid; c < BM * 8; c += THREADS) {
+                 const int r = c >> 3, ch = c & 7;
+                 uint4* cell = reinterpret_cast<uint4*>(p + r * 128 + swz<8>(r, ch) * 16);
+                 const uint4 raw = *cell;
+@@ -159,7 +162,7 @@ __device__ __forceinline__ void down_body(const __nv_bfloat16* __restrict__ H, c
+ #pragma unroll
+         for (int j = 0; j < 3; ++j) {
+             if (!valid[j]) continue;
+-            const int col = (ct * DN_SPLIT + warp * 3 + j) * 8 + 2 * t4;
++            const int col = ((SINGLE ? 0 : ct * DN_SPLIT) + warp * 3 + j) * 8 + 2 * t4;
+ #pragma unroll
+             for (int h = 0; h < 2; ++h) {
+                 const int row = m0 + i * 16 + g8 + h * 8;
+diff --git a/zig/kernels/cuda/flashnext_qsa_tile.cuh b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+index 5ead9835..4b1abe53 100644
+--- a/zig/kernels/cuda/flashnext_qsa_tile.cuh
++++ b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+@@ -84,4 +84,153 @@ __global__ void __launch_bounds__(256) scores(const __nv_bfloat16* __restrict__
+                                               float* __restrict__ SC, int NB, int RATIO, int TOP, int rows) {
+     scores_body<R, HI, false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});
+ }
++
++// Tensor-Core (BF16 m16n8k16 HMMA) QSA indexer scores for prefill (HI=4, DI=128, contiguous POOLED).
++// Each CTA handles 16 query rows (64 M-vectors) x up to 256 key blocks (4 x BN=64 tiles), reusing IQ in SMEM.
++__device__ __forceinline__ void scores_hmma_body(const __nv_bfloat16* __restrict__ IQ,
++                                                      const __nv_bfloat16* __restrict__ POOLED,
++                                                      const int* __restrict__ POS0, float* __restrict__ SC, int NB,
++                                                      int RATIO, int TOP, int rows) {
++    constexpr int BM_ROWS = 16;
++    constexpr int BN = 64;
++    const int pos0 = POS0[0];
++    const int r0 = blockIdx.x * BM_ROWS;
++    const int last = min(r0 + BM_ROWS, rows) - 1;
++    const int cmax = (pos0 + last + 1) / RATIO;
++    const int b0 = blockIdx.y * (4 * BN);
++    if (cmax <= TOP || b0 >= cmax) return;
++
++    __shared__ __align__(128) __nv_bfloat16 sa[2][64][64];
++    __shared__ __align__(128) __nv_bfloat16 sb[2][64][64];
++
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5, lane = tid & 31;
++    const int wm = warp >> 1, wn = warp & 1;
++
++    // Stage IQ[r0..r0+15, 0..3, 0..127] once into sa[0..1] (swizzled, 16 KiB total).
++#pragma unroll
++    for (int e = tid; e < 64 * 8; e += 128) {
++        const int m = e >> 3, ch = e & 7;
++        const int r = r0 + (m >> 2);
++        const bool ok = r < rows;
++        const long long base = static_cast<long long>(min(r, rows - 1)) * 4 * DI + (m & 3) * DI;
++        const int sw = qmm_frag::swz<8>(m, ch) * 8;
++        qmm_frag::cp16z(&sa[0][m][sw], IQ + base + ch * 8, ok);
++        qmm_frag::cp16z(&sa[1][m][sw], IQ + base + 64 + ch * 8, ok);
++    }
++
++    auto load_b = [&](int sbuf, int b_tile, int kh) {
++#pragma unroll
++        for (int e = tid; e < 64 * 8; e += 128) {
++            const int n = e >> 3, ch = e & 7;
++            const int b = b_tile + n;
++            const bool ok = b < cmax;
++            qmm_frag::cp16z(&sb[sbuf][n][qmm_frag::swz<8>(n, ch) * 8],
++                            POOLED + static_cast<long long>(min(b, cmax - 1)) * DI + kh * 64 + ch * 8, ok);
++        }
++        qmm_frag::commit();
++    };
++
++    const int ntiles = min(4, (cmax - b0 + BN - 1) / BN);
++    const float scale = __fsqrt_rn(static_cast<float>(DI));
++    load_b(0, b0, 0);
++    load_b(1, b0, 1);
++
++    for (int t = 0; t < ntiles; ++t) {
++        const int b_tile = b0 + t * BN;
++        float acc[2][4][4] = {};
++
++        // K-half 0 (d = 0..63)
++        qmm_frag::wait<1>();
++        __syncthreads();
++#pragma unroll
++        for (int kt = 0; kt < 4; kt += 2) {
++            uint32_t a0[2][4], a1[2][4];
++#pragma unroll
++            for (int mi = 0; mi < 2; ++mi) {
++                const int mr = (wm * 2 + mi) * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                const int ch0 = kt * 2 + (lane >> 4);
++                const int ch1 = (kt + 1) * 2 + (lane >> 4);
++                qmm_frag::ldmatrix4(a0[mi], &sa[0][mr][qmm_frag::swz<8>(mr, ch0) * 8]);
++                qmm_frag::ldmatrix4(a1[mi], &sa[0][mr][qmm_frag::swz<8>(mr, ch1) * 8]);
++            }
++#pragma unroll
++            for (int nj = 0; nj < 4; ++nj) {
++                const int nr = (wn * 4 + nj) * 8 + (lane & 7);
++                const int chb = kt * 2 + (lane >> 3);
++                uint32_t b[4];
++                qmm_frag::ldmatrix4(b, &sb[0][nr][qmm_frag::swz<8>(nr, chb) * 8]);
++#pragma unroll
++                for (int mi = 0; mi < 2; ++mi) {
++                    qmm_frag::mma(acc[mi][nj], a0[mi], b[0], b[1]);
++                    qmm_frag::mma(acc[mi][nj], a1[mi], b[2], b[3]);
++                }
++            }
++        }
++        __syncthreads();
++        if (t + 1 < ntiles) load_b(0, b_tile + BN, 0);
++        else qmm_frag::commit();
++
++        // K-half 1 (d = 64..127)
++        qmm_frag::wait<1>();
++        __syncthreads();
++#pragma unroll
++        for (int kt = 0; kt < 4; kt += 2) {
++            uint32_t a0[2][4], a1[2][4];
++#pragma unroll
++            for (int mi = 0; mi < 2; ++mi) {
++                const int mr = (wm * 2 + mi) * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
++                const int ch0 = kt * 2 + (lane >> 4);
++                const int ch1 = (kt + 1) * 2 + (lane >> 4);
++                qmm_frag::ldmatrix4(a0[mi], &sa[1][mr][qmm_frag::swz<8>(mr, ch0) * 8]);
++                qmm_frag::ldmatrix4(a1[mi], &sa[1][mr][qmm_frag::swz<8>(mr, ch1) * 8]);
++            }
++#pragma unroll
++            for (int nj = 0; nj < 4; ++nj) {
++                const int nr = (wn * 4 + nj) * 8 + (lane & 7);
++                const int chb = kt * 2 + (lane >> 3);
++                uint32_t b[4];
++                qmm_frag::ldmatrix4(b, &sb[1][nr][qmm_frag::swz<8>(nr, chb) * 8]);
++#pragma unroll
++                for (int mi = 0; mi < 2; ++mi) {
++                    qmm_frag::mma(acc[mi][nj], a0[mi], b[0], b[1]);
++                    qmm_frag::mma(acc[mi][nj], a1[mi], b[2], b[3]);
++                }
++            }
++        }
++        __syncthreads();
++        if (t + 1 < ntiles) load_b(1, b_tile + BN, 1);
++        else qmm_frag::commit();
++
++        // Reduce ReLU(dot) across the 4 heads in-warp (groupID 0..3 -> row 0, 4..7 -> row 1) and store SC.
++#pragma unroll
++        for (int mi = 0; mi < 2; ++mi) {
++#pragma unroll
++            for (int nj = 0; nj < 4; ++nj) {
++#pragma unroll
++                for (int h2 = 0; h2 < 2; ++h2) {
++                    float v0 = fmaxf(acc[mi][nj][2 * h2], 0.0f);
++                    float v1 = fmaxf(acc[mi][nj][2 * h2 + 1], 0.0f);
++                    v0 = __fadd_rn(v0, __shfl_xor_sync(0xffffffffu, v0, 4));
++                    v0 = __fadd_rn(v0, __shfl_xor_sync(0xffffffffu, v0, 8));
++                    v1 = __fadd_rn(v1, __shfl_xor_sync(0xffffffffu, v1, 4));
++                    v1 = __fadd_rn(v1, __shfl_xor_sync(0xffffffffu, v1, 8));
++                    if (((lane >> 2) & 3) == 0) {
++                        const int r = r0 + (wm * 2 + mi) * 4 + h2 * 2 + ((lane >> 4) & 1);
++                        const int col = b_tile + (wn * 4 + nj) * 8 + (lane & 3) * 2;
++                        if (r < rows) {
++                            const int complete = (pos0 + r + 1) / RATIO;
++                            if (complete > TOP) {
++                                if (col < complete) SC[static_cast<long long>(r) * NB + col] = __fdiv_rn(v0, scale);
++                                if (col + 1 < complete) SC[static_cast<long long>(r) * NB + col + 1] = __fdiv_rn(v1, scale);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    qmm_frag::wait<0>();
++}
++
+ }  // namespace qsa_tile
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index bfa31b89..9040b2b5 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -514,11 +514,15 @@ pub fn Pass(comptime Tri: type) type {
+             self.pos0 = pos0;
+             self.pending = null;
+             self.pending_f32 = false;
+-            // the gather writes the scratch's pinned rows, so the last pass's uploads must have read them first
+-            if (!self.prepared and !self.staged) try s.ready();
++            // alternate pinned staging slots so chunk k+1 can gather PLE rows while chunk k executes on GPU
++            if (!self.prepared and !self.staged) {
++                s.nextSlot();
++                try s.ready();
++            }
+             const emb = s.hostEmb(n);
+             const xs = s.hostXs(n);
+-            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes };
++            const need_xs = self.m.layers[ple_layer].key.native == null or self.m.layers[ple_layer].val.native == null;
++            var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes, .skip_xs = !need_xs };
+             var thread: ?std.Thread = if (self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
+             defer if (thread) |th| th.join();
+             if (!self.staged) try self.stage(ids);
+@@ -537,7 +541,7 @@ pub fn Pass(comptime Tri: type) type {
+                     if (Kernels.profile()) std.debug.print("batch: {d} rows' n-gram rows gathered on the host in {d:.1} ms\n", .{ n, @as(f64, @floatFromInt(gather.ns)) / 1e6 });
+                     if (!self.staged) {
+                         try self.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
+-                        try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
++                        if (need_xs) try self.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
+                         if (!self.prepared) try s.uploaded();
+                     }
+                     if (self.pending != null) try self.writeback(0, n);
+@@ -558,14 +562,16 @@ pub fn Pass(comptime Tri: type) type {
+                     try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
+                 }
+                 if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
+-                const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
++                const was_zero = self.zero_slices;
++                const sl = zs.slices(was_zero, s.cap, n, self.out_slices);
++                const wb_slices: usize = if (was_zero) 1 else sl.count;
+                 self.zero_slices = false;
+                 if (layer + 1 == self.m.layers.len and self.unreadTail()) break; // head(.none) reads none of these rows
+                 if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
+-                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, wb_slices);
+                     try hc.readoutNative(self, lw.mlp_hc, 0, n);
+                 } else {
+-                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
++                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, wb_slices);
+                     try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
+                 }
+                 try self.moeBlockKeep(lw, keep);
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 89f90eac..fd803d6b 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -157,6 +157,8 @@ pub const Hooks = struct {
+     marks: [max_marks]Mark = .{ .{}, .{} },
+     /// TF_FLASHNEXT_GRAPH_TAIL: a lone verify's copies and row best around the pass, in its graph when it has one.
+     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
++    /// Non-final prompt chunks with no snapshot marks can return without draining the GPU stream so chunk k+1 overlaps PLE pread.
++    async_complete: bool = false,
+ };
+ 
+ /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
+@@ -328,10 +330,11 @@ pub const Scratch = struct {
+     hc_part_bytes: usize = 0,
+     inv: u64 = 0,
+     dummy: u64 = 0,
+-    /// Pinned host copies of what a pass uploads (ids, positions, n-gram rows and sums), owned until the copies land.
+-    host: ?cuda.HostBuffer = null,
+-    /// The uploads from `host` and the event recorded after a pass's last one: the next pass waits before writing it.
+-    staging: ?Staging(Uploads) = null,
++    /// Double-buffered pinned host staging slots so chunk k+1 can gather PLE rows while chunk k runs on GPU.
++    hosts: [2]?cuda.HostBuffer = .{ null, null },
++    /// Per-slot upload fences: switching slots lets the next prompt chunk stage without waiting on chunk k's full pass.
++    stagings: [2]?Staging(Uploads) = .{ null, null },
++    slot: u1 = 0,
+ 
+     fn add(s: *Scratch, gpa: std.mem.Allocator, d: *const cuda.Driver, len: usize) !u64 {
+         var b = try cuda.DeviceBuffer.alloc(d, @max(len, 256));
+@@ -349,37 +352,42 @@ pub const Scratch = struct {
+         return .{ 0, pos, emb, xs, tab, tab + lanes_bytes };
+     }
+ 
+-    /// Waits until the last pass's uploads have read `host` (they are queued behind its kernels), so it may change.
++    /// Advance to the alternate pinned host staging slot.
++    pub fn nextSlot(s: *Scratch) void {
++        s.slot ^= 1;
++    }
++
++    /// Waits until the active slot's previous uploads have read its pinned buffer, so it may change.
+     pub fn ready(s: *Scratch) !void {
+-        if (s.staging) |*g| try g.ready();
++        if (s.stagings[s.slot]) |*g| try g.ready();
+     }
+ 
+-    /// A queued copy from `host` to the device, which must stay unchanged until it lands.
++    /// A queued copy from the active slot's pinned buffer to the device, which must stay unchanged until it lands.
+     pub fn upload(s: *Scratch, dst: u64, src: []const u8) !void {
+-        try s.staging.?.upload(dst, src);
++        try s.stagings[s.slot].?.upload(dst, src);
+     }
+ 
+-    /// Marks `host` read once the stream reaches here: every upload queued before this point has copied its bytes.
++    /// Marks the active slot's pinned buffer read once the stream reaches here.
+     pub fn uploaded(s: *Scratch) !void {
+-        if (s.staging) |*g| try g.fence();
++        if (s.stagings[s.slot]) |*g| try g.fence();
+     }
+ 
+     /// The staged ids [n], positions [n] (in 16-byte rows), n-gram rows [n, dims] and their 32-group sums.
+     pub fn hostIds(s: *const Scratch, n: usize) []i32 {
+-        return @alignCast(std.mem.bytesAsSlice(i32, s.host.?.bytes[hostAt(s.cap)[0]..][0 .. n * 4]));
++        return @alignCast(std.mem.bytesAsSlice(i32, s.hosts[s.slot].?.bytes[hostAt(s.cap)[0]..][0 .. n * 4]));
+     }
+     pub fn hostPos(s: *const Scratch, n: usize) []i32 {
+-        return @alignCast(std.mem.bytesAsSlice(i32, s.host.?.bytes[hostAt(s.cap)[1]..][0 .. n * 4]));
++        return @alignCast(std.mem.bytesAsSlice(i32, s.hosts[s.slot].?.bytes[hostAt(s.cap)[1]..][0 .. n * 4]));
+     }
+     /// The staged lane table (lanes_bytes).
+     pub fn hostLanes(s: *const Scratch) []u8 {
+-        return s.host.?.bytes[hostAt(s.cap)[4]..][0..lanes_bytes];
++        return s.hosts[s.slot].?.bytes[hostAt(s.cap)[4]..][0..lanes_bytes];
+     }
+     pub fn hostEmb(s: *const Scratch, n: usize) []u16 {
+-        return @alignCast(std.mem.bytesAsSlice(u16, s.host.?.bytes[hostAt(s.cap)[2]..][0 .. n * dims * 2]));
++        return @alignCast(std.mem.bytesAsSlice(u16, s.hosts[s.slot].?.bytes[hostAt(s.cap)[2]..][0 .. n * dims * 2]));
+     }
+     pub fn hostXs(s: *const Scratch, n: usize) []f32 {
+-        return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
++        return @alignCast(std.mem.bytesAsSlice(f32, s.hosts[s.slot].?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
+     }
+ 
+     /// Bytes `alloc(cap)` takes on the device.
+@@ -497,19 +505,21 @@ pub const Scratch = struct {
+         s.dummy = try s.add(gpa, d, 4096);
+         try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
+         try stream.synchronize();
+-        s.host = try cuda.HostBuffer.alloc(d, hostAt(cap)[5]);
+-        s.staging = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
++        for (0..2) |i| {
++            s.hosts[i] = try cuda.HostBuffer.alloc(d, hostAt(cap)[5]);
++            s.stagings[i] = .{ .q = .{ .stream = stream, .event = try cuda.Event.init(d, false) } };
++        }
+         if (shared.on()) s.side = try shared.Side.init(d); // last: a refused allocation above never makes a stream
+         return s;
+     }
+ 
+     pub fn free(s: *Scratch, gpa: std.mem.Allocator) void {
+-        if (s.staging) |*g| {
+-            // no queued upload may still read `host`; a wait that fails has lost the context, and its copies with it
++        for (&s.stagings) |*st| if (st.*) |*g| {
++            // no queued upload may still read its pinned buffer; a wait that fails has lost the context, and its copies with it
+             g.ready() catch {};
+             g.q.event.deinit();
+-        }
+-        if (s.host) |*h| h.free();
++        };
++        for (&s.hosts) |*hb| if (hb.*) |*h| h.free();
+         if (s.side) |*x| x.deinit();
+         for (s.bufs.items) |*b| b.free();
+         s.bufs.deinit(gpa);
+@@ -574,12 +584,14 @@ pub const Gather = struct {
+     io: std.Io,
+     /// A round's rows, each gathered after its own stream's history (empty: every row after `history`).
+     lanes: []const Lane = &.{},
++    /// Native BF16/FP8 PLE key/val projections never read 32-group sums (`ple_xs`), so skip CPU `sumGroups`.
++    skip_xs: bool = false,
+ 
+     pub fn main(g: *Gather) void {
+         const t0 = std.Io.Clock.awake.now(g.io).toNanoseconds();
+         defer g.ns = std.Io.Clock.awake.now(g.io).toNanoseconds() - t0;
+         if (g.lanes.len == 0) {
+-            g.ngram.rows(g.history, g.ids, g.emb, g.xs) catch |err| {
++            g.ngram.rowsOptXs(g.history, g.ids, g.emb, if (g.skip_xs) null else g.xs) catch |err| {
+                 g.failed = err;
+             };
+             return;
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 8355d3cf..1e3fb373 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -61,6 +61,7 @@ const Fns = struct {
+     pool: cuda.Function,
+     scores: cuda.Function,
+     scores_tile: cuda.Function,
++    scores_hmma: cuda.Function,
+     chunks: cuda.Function,
+     chunks_ahead: cuda.Function,
+     chunks_one: cuda.Function,
+@@ -164,6 +165,7 @@ pub const Glue = struct {
+             .pool = try g.attn.function("fn_qsa_pool"),
+             .scores = try g.attn.function("fn_qsa_scores"),
+             .scores_tile = try g.attn.function("_ZN8qsa_tile6scoresILi8ELi4EEEvPK13__nv_bfloat16S3_PKiPfiiii"),
++            .scores_hmma = try g.attn.function("fn_qsa_scores_hmma"),
+             .chunks = try g.attn.function("fn_attn_chunks"),
+             .chunks_ahead = try g.attn.function("fn_attn_chunks_ahead"),
+             .chunks_one = try g.attn.function("fn_attn_chunks_one"),
+@@ -363,6 +365,9 @@ pub const Glue = struct {
+             // 8 rows and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
+             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
+             if (pg.pt != 0) a.add(pg);
++            if (pg.pt == 0 and rows >= 16) {
++                return go(g.f.scores_hmma, s, .{ cdiv(rows, 16), cdiv(blocks, 256), 1 }, 128, 0, &a);
++            }
+             const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
+             return go(f, s, .{ cdiv(rows, 8), cdiv(blocks, 256), 1 }, 256, 0, &a);
+         }
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 0d5e96cc..8c77e911 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -365,20 +365,23 @@ pub fn Namespace(comptime Tri: type) type {
+                 defer snaps.dropPrepared(self, l);
+                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
+                 const last = cut.stop == ids.len;
+-                self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
++                const has_stop_mark = !last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null;
++                const near_dflash = l.draft != null and self.dflash != null and cut.stop + @import("cuda_dflash.zig").MAX_CTX > ids.len;
++                const async_chunk = !last and cut.kept == 0 and !has_stop_mark and !near_dflash;
+                 if (self.dflash) |dr| {
+                     try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{
+                         .logits = if (last) .last else .none,
+                         .taps = if (l.draft != null) dr.taps(true) else null,
+                         .prompt = true,
+                         .marks = marks,
++                        .async_complete = async_chunk,
+                     });
+                     if (l.draft != null) try dr.promptSegment(self.engine, l.slot, at, cut.stop - at, ids.len, 0);
+                 } else if (l.draft) |*d| {
+                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                 } else if (self.ranks) |r| {
+                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
+-                } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
++                } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks, .async_complete = !last and cut.kept == 0 and !has_stop_mark });
+                 l.filled = if (last) null else cut.stop;
+                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
+                 if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 63e0e237..2a31c42c 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -526,9 +526,15 @@ pub const Ngram = struct {
+ 
+     /// `embedding` for each token after `history` (moved past the chunk) into out and xs, read by up to 128 threads.
+     pub fn rows(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: []f32) !void {
++        return g.rowsOptXs(history, tokens, out, xs);
++    }
++
++    /// Like `rows`, skipping 32-group sums when `xs` is null (native BF16/FP8 PLE projections).
++    pub fn rowsOptXs(g: *const Ngram, history: []i64, tokens: []const u32, out: []u16, xs: ?[]f32) !void {
+         const heads = g.hash.heads;
+         const w = g.width();
+-        if (history.len != g.hash.n - 1 or out.len != tokens.len * w or xs.len != out.len / 32) return error.UnexpectedTensor;
++        if (history.len != g.hash.n - 1 or out.len != tokens.len * w) return error.UnexpectedTensor;
++        if (xs) |x| if (x.len != out.len / 32) return error.UnexpectedTensor;
+         const items = tokens.len * heads;
+         const ids = try g.gpa.alloc(i64, items);
+         defer g.gpa.free(ids);
+@@ -548,15 +554,17 @@ pub const Ngram = struct {
+             const split: Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
+             try g.pool.?.run(n_threads, .{ .ctx = &split, .run = Split.part });
+         }
+-        for (0..tokens.len) |t| {
+-            const row = out[t * w ..][0..w];
+-            if (g.format == .mlx and g.scale != 1) {
+-                for (row) |*v| {
+-                    const f: f32 = @bitCast(@as(u32, v.*) << 16);
+-                    v.* = toBf16(f * g.scale);
++        if ((g.format == .mlx and g.scale != 1) or xs != null) {
++            for (0..tokens.len) |t| {
++                const row = out[t * w ..][0..w];
++                if (g.format == .mlx and g.scale != 1) {
++                    for (row) |*v| {
++                        const f: f32 = @bitCast(@as(u32, v.*) << 16);
++                        v.* = toBf16(f * g.scale);
++                    }
+                 }
++                if (xs) |x| sumGroups(row, x[t * (w / 32) ..][0 .. w / 32]);
+             }
+-            sumGroups(row, xs[t * (w / 32) ..][0 .. w / 32]);
+         }
+         @memcpy(history, hist[0..history.len]);
+     }
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index c782a314..f0adfae0 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -432,7 +432,7 @@ pub const Engine = struct {
+         while (at < ids.len) {
+             const n = @min(s.cap, ids.len - at);
+             const last = at + n == ids.len;
+-            e.ngram.warmAhead(ids, at + n, @min(ids.len, at + n + s.cap));
++            // Double-buffered chunk pipelining overlaps chunk k+1's actual pread behind chunk k's GPU pass.
+             p.hooks.logits = if (last) hooks.logits else .none;
+             p.hooks.streams = if (hooks.streams != 0) hooks.streams + at * wide * 2 else 0;
+             if (hooks.taps) |t| {
+@@ -445,7 +445,7 @@ pub const Engine = struct {
+             at += n;
+         }
+         if (hooks.tail) |t| try t.last(e.stream.*, s.ple_nrow);
+-        if (hooks.logits == .none) try e.complete();
++        if (hooks.logits == .none and !hooks.async_complete) try e.complete();
+         seq.fed += ids.len;
+     }
+     /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).
+diff --git a/zig/src/families/flashnext/cuda_tile_kernels.zig b/zig/src/families/flashnext/cuda_tile_kernels.zig
+index 3a48eee5..0eb07de8 100644
+--- a/zig/src/families/flashnext/cuda_tile_kernels.zig
++++ b/zig/src/families/flashnext/cuda_tile_kernels.zig
+@@ -18,6 +18,8 @@ pub const fact_smem: u32 = 3 * (2 * 64 * 64 + 2 * 128 * 16 + 2 * 2 * 128 * 2 + 2
+ /// The BF16 read-out's fused prompt tiles (flashnext_hcn.cu): the down in CTAs of 16 * mt rows, the up+mix at mt 3.
+ pub const hcn_down_names = [_][:0]const u8{ "fn_hcn_down2", "fn_hcn_down3", "fn_hcn_down4" };
+ pub const hcn_down_mt = [_]usize{ 2, 3, 4 };
++pub const hcn_down_one_name: [:0]const u8 = "fn_hcn_down_one2";
++pub const hcn_down_one_mt: usize = 2;
+ pub const hcn_up_name: [:0]const u8 = "fn_hcn_up3";
+ pub const hcn_up_mt: usize = 3;
+ 
+@@ -40,6 +42,7 @@ pub const TileKernels = struct {
+     hcf_up: cuda.Function,
+     hcn_mod: cuda.Module,
+     hcn_down: [hcn_down_names.len]cuda.Function,
++    hcn_down_one: cuda.Function,
+     hcn_up: cuda.Function,
+     /// The device's SMs, over which the fused read-out picks its down tile.
+     sms: usize,
+@@ -73,6 +76,8 @@ pub const TileKernels = struct {
+             f.* = try k.hcn_mod.function(sym);
+             try f.allowDynamicShared(hcnDownSmem(mt));
+         }
++        k.hcn_down_one = try k.hcn_mod.function(hcn_down_one_name);
++        try k.hcn_down_one.allowDynamicShared(hcnDownSmem(hcn_down_one_mt));
+         k.hcn_up = try k.hcn_mod.function(hcn_up_name);
+         try k.hcn_up.allowDynamicShared(hcnUpSmem(hcn_up_mt));
+         var dev: c_int = 0;
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 966a27cc..779aae08 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -145,8 +145,16 @@ pub fn readoutFused(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Sc
+     const act = s.act + r0 * low * 2;
+     const xs_act = s.xs_act + r0 * (low / 32) * 4;
+     const inj = if (hc_w.has_inj == 1) s.inj + r0 * streams * 2 else act;
+-    const di = pickDown(n, k.tiles.sms);
+-    try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
++    if (down.n <= 264) {
++        var a: cuda.Args = .{};
++        for ([_]u64{ h, pss, hc_w.scale.ptr, down.codes, s.hc_part }) |v| a.add(v);
++        for ([_]usize{ n, down.n, down.k, cuda.qmmf.slices(down), dims, dims / 256, streams }) |v| a.add(cint(v));
++        a.add(eps);
++        try cuda.launch.launch(k.tiles.hcn_down_one, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * tk.hcn_down_one_mt)) }, .block = .{ .x = 352 }, .shared = tk.hcnDownSmem(tk.hcn_down_one_mt) }, stream, &a);
++    } else {
++        const di = pickDown(n, k.tiles.sms);
++        try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
++    }
+     try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+     try fusedUpMix(k.tiles.hcn_up, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);
+ }

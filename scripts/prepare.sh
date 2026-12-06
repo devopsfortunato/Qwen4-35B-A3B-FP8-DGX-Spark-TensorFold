@@ -45,7 +45,7 @@ elif ! nvidia-smi -L >/dev/null 2>&1; then warn "nvidia-smi failed: is the NVIDI
 docker info 2>/dev/null | grep -qi nvidia || warn "docker does not list an nvidia runtime; --gpus all may fail"
 
 PATCHES_HASH=$(image_hash)
-EXPECTED_PATCHES=12
+EXPECTED_PATCHES=14
 shopt -s nullglob
 _patch_files=(patches/*.patch)
 shopt -u nullglob
@@ -121,7 +121,7 @@ ARG TF_REF
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
-ARG EXPECTED_PATCHES=12
+ARG EXPECTED_PATCHES=14
 COPY patches /opt/tf-patches
 RUN cd /tensorfold && applied=0 && \
     for p in $(LC_ALL=C ls /opt/tf-patches/*.patch); do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; applied=$((applied + 1)); done && \
