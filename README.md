@@ -1,7 +1,7 @@
 <h1 align="center">Qwen4-35B-A3B-FP8 on one DGX Spark (TensorFold)</h1>
 
 <p align="center">
-  <sub>by <a href="https://github.com/devopsfortunato">devopsfortunato</a> · adapted from <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a>'s DGX Spark TensorFold template</sub>
+  <sub>by <a href="https://github.com/devopsfortunato">devopsfortunato</a>
   <br>
   <sub><b>Qwen4-35B-A3B-FP8 + BF16 n-gram PLE</b> · 1M context · DFlash2 · patches <code>0001</code>–<code>0012</code></sub>
 </p>
