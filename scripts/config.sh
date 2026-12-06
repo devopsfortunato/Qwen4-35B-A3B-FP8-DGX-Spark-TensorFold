@@ -24,8 +24,37 @@ MODEL_REPO="${MODEL_REPO:-Qwen/Qwen4-35B-A3B-FP8}"
 MODEL_REV="${MODEL_REV:-4d35041fcd017a5608bd83bb65388757919d029c}"
 MODEL_FETCH="${MODEL_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh when the folder is incomplete
 MODEL_MOUNT=/models/qwen4
-QUANT_LABEL="FP8 128x128 block-scaled experts, BF16 dense, FP8 PLE"
+# BF16_NGRAM=1 (default): stream unquantized BF16 ngram_embedding PLE shards (128 shards from Qwen/Qwen4-35B-A3B,
+# ~38.4 GiB on NVMe via zero-copy pread) alongside FP8 MoE experts for higher quality and -18% fewer tokens with
+# zero extra GPU VRAM. Set BF16_NGRAM=0 to use the checkpoint's bundled FP8 PLE (~56 GiB total disk).
+BF16_NGRAM="${BF16_NGRAM:-1}"
+BF16_NGRAM_REPO="${BF16_NGRAM_REPO:-Qwen/Qwen4-35B-A3B}"
+BF16_NGRAM_REV="${BF16_NGRAM_REV:-849378c8db0d4537b7c6731738147378729d8920}"
+BF16_NGRAM_RAW_DIR="${BF16_NGRAM_RAW_DIR:-$HOME/models/hf/qwen4-bf16-ngram-raw}"
+BF16_NGRAM_DIR="${BF16_NGRAM_DIR:-$HOME/models/hf/Qwen4-35B-A3B-FP8-bf16ngram}"
+BF16_NGRAM_FETCH="${BF16_NGRAM_FETCH:-1}"
+BF16_NGRAM_GIB=42
+if [[ "$BF16_NGRAM" == 1 ]]; then
+  QUANT_LABEL="FP8 128x128 block-scaled experts, BF16 dense, BF16 PLE"
+else
+  QUANT_LABEL="FP8 128x128 block-scaled experts, BF16 dense, FP8 PLE"
+fi
 CKPT_GIB=57
+
+# Pinned SHA-256 hashes for Qwen/Qwen4-35B-A3B @ 849378c8db0d4537b7c6731738147378729d8920 BF16 ngram shards (00001..00010 + extracted 11).
+BF16_NGRAM_SHA256_MANIFEST='8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980  model-00001-of-00033.safetensors
+d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb  model-00002-of-00033.safetensors
+cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71  model-00003-of-00033.safetensors
+04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be  model-00004-of-00033.safetensors
+41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044  model-00005-of-00033.safetensors
+d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce  model-00006-of-00033.safetensors
+0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751  model-00007-of-00033.safetensors
+c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779  model-00008-of-00033.safetensors
+e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640  model-00009-of-00033.safetensors
+5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017  model-00010-of-00033.safetensors'
+BF16_NGRAM_SHARD11_RAW_SHA256='fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81'
+BF16_NGRAM_EXTRACTED11_NAME='model-ngram-bf16-11.safetensors'
+BF16_NGRAM_EXTRACTED11_SHA256='15c49a73ddea94af7d6e3b7ef0c343caddbbb25de974417b56a08634f04cbf4b'
 
 # Pinned SHA-256 hashes for Qwen/Qwen4-35B-A3B-FP8 @ 4d35041fcd017a5608bd83bb65388757919d029c (33 shards + tokenizers).
 TARGET_SHA256_MANIFEST='590b39795890b183ec2611a98426cb940769ab4ed0ec99d37c1483dc93250554  model-00001-of-00033.safetensors
@@ -236,15 +265,22 @@ weights_stamp() {
     done < <(printf '%s\n' "$DRAFTER_META_SHA256_MANIFEST" | awk 'NF >= 2 { print $2 }')
     files+=("$DRAFTER_DIR/$DRAFTER_NAME")
   fi
+  if [[ "$BF16_NGRAM" == 1 ]]; then
+    while IFS= read -r rel; do
+      [[ -n "$rel" ]] && files+=("$BF16_NGRAM_RAW_DIR/$rel")
+    done < <(printf '%s\n' "$BF16_NGRAM_SHA256_MANIFEST" | awk 'NF >= 2 { print $2 }')
+    files+=("$BF16_NGRAM_DIR/$BF16_NGRAM_EXTRACTED11_NAME")
+    files+=("$BF16_NGRAM_DIR/model.safetensors.index.json" "$BF16_NGRAM_DIR/config.json")
+  fi
   for f in "${files[@]}"; do
     out+="$(stat -L -c '%d:%i:%s:%.Y:%.Z' "$f" 2>/dev/null || echo missing) "
   done
   local meta_digest
-  meta_digest=$(printf '%s\n%s\n%s\n%s\n' "$TARGET_SHA256_MANIFEST" "$TARGET_META_SHA256_MANIFEST" "$DRAFTER_SHA256" "$DRAFTER_META_SHA256_MANIFEST" | sha256sum | cut -c1-16)
-  echo "dir=$MODEL_DIR rev=$MODEL_REV d2=$DFLASH2 d2dir=$DRAFTER_DIR d2rev=$DRAFTER_REV shadows=$(shadow_state) manifest=$meta_digest $out"
+  meta_digest=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$TARGET_SHA256_MANIFEST" "$TARGET_META_SHA256_MANIFEST" "$DRAFTER_SHA256" "$DRAFTER_META_SHA256_MANIFEST" "$BF16_NGRAM_SHA256_MANIFEST" "$BF16_NGRAM_EXTRACTED11_SHA256" | sha256sum | cut -c1-16)
+  echo "dir=$MODEL_DIR rev=$MODEL_REV d2=$DFLASH2 d2dir=$DRAFTER_DIR d2rev=$DRAFTER_REV bf16ng=$BF16_NGRAM bf16raw=$BF16_NGRAM_RAW_DIR bf16dir=$BF16_NGRAM_DIR bf16rev=$BF16_NGRAM_REV shadows=$(shadow_state) manifest=$meta_digest $out"
 }
 prepared_state() {
   local label
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
-  echo "model=$MODEL_DIR@$MODEL_REV d2=$DFLASH2@$DRAFTER_REV $(weights_stamp)image=$label patches=$(image_hash)"
+  echo "model=$MODEL_DIR@$MODEL_REV d2=$DFLASH2@$DRAFTER_REV bf16ng=$BF16_NGRAM@$BF16_NGRAM_REV $(weights_stamp)image=$label patches=$(image_hash)"
 }

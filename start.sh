@@ -5,20 +5,21 @@
 # Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                         # 1,048,576-token window, fp8 KV, DFlash2 drafts
+#   ./start.sh                         # 1,048,576-token window, fp8 KV, BF16 ngram PLE, DFlash2 drafts
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
 #   ./start.sh restart --parallel 1 --context 262144
 #   CONTEXT=262144 ./start.sh restart  # a shorter window leaves memory for more streams or the prompt cache
 #   PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache (~97 GiB at 1M window)
+#   BF16_NGRAM=0 ./start.sh restart    # use bundled FP8 PLE instead of BF16 ngram overlay (~56 GiB disk)
 #   DRAFTS=0 ./start.sh restart        # no drafter (--no-drafts)
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT, THINKING_BUDGET, THINKING_RESERVE,
-#            LOOP_GUARD, TOOL_THINK_CLOSE, PROMPT_CACHE_GIB, DRAFTS, DRAFTER, KV_DTYPE,
+#            LOOP_GUARD, TOOL_THINK_CLOSE, PROMPT_CACHE_GIB, DRAFTS, DRAFTER, KV_DTYPE, BF16_NGRAM,
 #            VISION, VISION_URLS, VISION_MAX_IMAGES, VISION_IMAGE_TOKENS,
 #            TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
-#   files    MODEL_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
+#   files    MODEL_DIR, BF16_NGRAM_RAW_DIR, BF16_NGRAM_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, NATIVE_FP_DECODE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
 #   engine   every TENSORFOLD_*, TF_FLASHNEXT_*, TF_REASONING_*, TF_TOOL_CALL_* and TF_KPROF* variable goes into the
@@ -39,7 +40,7 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576 (the model's window), not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
-for v in THINKING DRAFTS VISION VISION_URLS LOOP_GUARD TOOL_THINK_CLOSE; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+for v in THINKING DRAFTS VISION VISION_URLS LOOP_GUARD TOOL_THINK_CLOSE BF16_NGRAM; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(minimal|low|medium|high|xhigh|max)$ ]] ||
   die "REASONING_EFFORT is minimal, low, medium, high, xhigh or max, not $REASONING_EFFORT"
 [[ -z "$THINKING_BUDGET" || "$THINKING_BUDGET" =~ ^[1-9][0-9]*$ ]] || die "THINKING_BUDGET is a positive token count, not $THINKING_BUDGET"
@@ -109,8 +110,8 @@ source ./scripts/banner.sh
 echo
 banner
 printf '\n%s  Mia'"'"'s TensorFold Start Script%s\n' "$M" "$R"
-printf '%s  %s · %s at once · %s-token window · %s KV · drafts %s · port %s%s\n\n' "$D" "$MODEL_LABEL" \
-  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )" "$EFF_PORT" "$R"
+printf '%s  %s · %s at once · %s-token window · %s KV · %s PLE · drafts %s · port %s%s\n\n' "$D" "$MODEL_LABEL" \
+  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "$( [[ "$BF16_NGRAM" == 1 ]] && echo BF16 || echo FP8 )" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )" "$EFF_PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -152,6 +153,20 @@ KCACHE=$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE
 [[ "$KCACHE" =~ ^[0-9a-f]{12}$ ]] || KCACHE=$(image_hash)
 [[ -f "$MODEL_DIR/config.json" && -f "$MODEL_DIR/model-00001-of-00033.safetensors" ]] || missing "$MODEL_DIR holds no Qwen4-35B-A3B-FP8 checkpoint: set MODEL_DIR"
 if ! shadow_err=$(check_no_shadows); then missing "$shadow_err"; fi
+MODEL_MOUNTS=(-v "$MODEL_DIR":"$MODEL_MOUNT":ro)
+SERVE_MODEL_HOST_DIR="$MODEL_DIR"
+if [[ "$BF16_NGRAM" == 1 ]]; then
+  [[ -f "$BF16_NGRAM_DIR/config.json" && -f "$BF16_NGRAM_DIR/$BF16_NGRAM_EXTRACTED11_NAME" ]] ||
+    missing "$BF16_NGRAM_DIR holds no BF16 ngram overlay: run scripts/prepare.sh or set BF16_NGRAM=0"
+  _m_real=$(readlink -f "$MODEL_DIR")
+  _ng_real=$(readlink -f "$BF16_NGRAM_RAW_DIR")
+  MODEL_MOUNTS=(
+    -v "$_m_real":"$_m_real":ro
+    -v "$_ng_real":"$_ng_real":ro
+    -v "$BF16_NGRAM_DIR":"$MODEL_MOUNT":ro
+  )
+  SERVE_MODEL_HOST_DIR="$BF16_NGRAM_DIR"
+fi
 DRAFT_MOUNT=()
 if [[ "$DFLASH2" == 1 ]]; then
   [[ -f "$DRAFTER_DIR/config.json" && -f "$DRAFTER_DIR/$DRAFTER_NAME" ]] ||
@@ -330,12 +345,26 @@ done < <(env | grep -E '^(TENSORFOLD|TF_FLASHNEXT|TF_REASONING|TF_TOOL_CALL)_[A-
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
 step 3 "Launch: container $CONTAINER_NAME"
+if (( ! DRY )) && [[ "$BF16_NGRAM" == 1 ]]; then
+  # Drop page-cached BF16 ngram shards from first-run download/hashing so cuMemGetInfo sees full UMA headroom for the prompt cache.
+  python3 -I - "$BF16_NGRAM_RAW_DIR" "$BF16_NGRAM_DIR" "$MODEL_DIR" <<'PY' 2>/dev/null || true
+import glob, os, sys
+for d in sys.argv[1:]:
+    for p in glob.glob(os.path.join(d, "*.safetensors")):
+        if os.path.isfile(p) and not os.path.islink(p):
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+PY
+fi
 log "tensorfold-native serve $MODEL_MOUNT --name $SERVED_NAME --host $HOST --port $PORT ${SERVE_ARGS[*]}${USER_ARGS[*]+ ${USER_ARGS[*]}}"
 here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --gpus all --ipc=host --network host
           --ulimit memlock=-1 --ulimit stack=67108864
           ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${KEY_ARGS[@]+"${KEY_ARGS[@]}"}
-          -v "$MODEL_DIR":"$MODEL_MOUNT":ro
+          "${MODEL_MOUNTS[@]}"
           ${DRAFT_MOUNT[@]+"${DRAFT_MOUNT[@]}"}
           -v "$KERNEL_CACHE/$KCACHE":/cache
           "$IMAGE"
@@ -408,7 +437,7 @@ printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED" "$EFF_PORT" "
 cat <<EOF
     API      http://${IP:-<spark-address>}:$EFF_PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
-    Model    $MODEL_DIR ($QUANT_LABEL)
+    Model    $SERVE_MODEL_HOST_DIR ($QUANT_LABEL)
     Window   $EFF_CTX tokens · $EFF_PAR at once · $EFF_KV KV · drafts $( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart

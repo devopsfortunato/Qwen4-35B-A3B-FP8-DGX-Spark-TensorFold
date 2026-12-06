@@ -1,0 +1,179 @@
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -331,8 +331,8 @@
+     return cfg.eos;
+ }
+ 
+-/// A table's row format: MLX affine words, NVFP4 codes with E4M3 group scales, or FP8 rows with one table scale.
+-pub const Format = enum { mlx, nvfp4, fp8 };
++/// A table's row format: MLX affine words, NVFP4 codes with E4M3 group scales, FP8 rows with one table scale, or raw BF16 rows.
++pub const Format = enum { mlx, nvfp4, fp8, bf16 };
+ 
+ /// The n-gram table held open for an engine's life: the hash, the scale, and each shard's slices of its mapped file.
+ pub const Ngram = struct {
+@@ -347,6 +347,7 @@
+     format: Format = .mlx,
+     tables: [max_shards]core.nvfp4_rows.Table = undefined,
+     tables8: [max_shards]ple_fp8.Table = undefined,
++    tables_bf16: [max_shards]ple_fp8.Bf16Table = undefined,
+     readers: [max_shards]ple_reader.Reader = undefined,
+     read_mode: ple_reader.Mode = .mmap,
+     warm_ahead: bool = false,
+@@ -391,6 +392,7 @@
+             .mlx => try tableScale(gpa, io, model_dir, wm),
+             .nvfp4 => try readScale(gpa, io, model_dir, wm, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale_2", true),
+             .fp8 => try readScale(gpa, io, model_dir, wm, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", true),
++            .bf16 => 1.0,
+         };
+         const dh = g.hash.dh;
+         var key: [180]u8 = undefined;
+@@ -415,6 +417,7 @@
+                 .mlx => .u32,
+                 .nvfp4 => .u8,
+                 .fp8 => .f8_e4m3,
++                .bf16 => .bf16,
+             };
+             const w = try file.tensor(try partNameFor(&key, shard, nested, "weight", modelopt), dtype);
+             const expected_rows: usize = @intCast(g.hash.starts[shard + 1] - g.hash.starts[shard]);
+@@ -468,6 +471,7 @@
+             .nvfp4 => bytes += advise(g.tables[shard].codes) + advise(g.tables[shard].scales),
+             .mlx => bytes += advise(g.w[shard]) + advise(g.s[shard]) + advise(g.b[shard]),
+             .fp8 => bytes += advise(g.tables8[shard].codes),
++            .bf16 => bytes += advise(g.tables_bf16[shard].bytes),
+         };
+         std.debug.print("n-gram table: {d:.1} GiB read ahead into the page cache\n", .{@as(f64, @floatFromInt(bytes)) / (1 << 30)});
+     }
+@@ -492,8 +496,10 @@
+             const row = out[i * dh ..][0..dh];
+             switch (g.format) {
+                 .mlx => try @import("cuda_tfq3.zig").dequantPleRow(g.bits[loc.shard], g.w[loc.shard], g.s[loc.shard], g.b[loc.shard], dh, loc.local, row),
+-                .nvfp4, .fp8 => if (g.read_mode == .pread)
++                .nvfp4, .fp8, .bf16 => if (g.read_mode == .pread)
+                     try g.readers[loc.shard].read(g.gpa, loc.local, row)
++                else if (g.format == .bf16)
++                    try g.tables_bf16[loc.shard].gather(&.{loc.local}, row)
+                 else if (g.format == .fp8)
+                     try g.tables8[loc.shard].gather(&.{loc.local}, row)
+                 else
+diff --git a/zig/src/families/flashnext/cuda_ple_ahead.zig b/zig/src/families/flashnext/cuda_ple_ahead.zig
+--- a/zig/src/families/flashnext/cuda_ple_ahead.zig
++++ b/zig/src/families/flashnext/cuda_ple_ahead.zig
+@@ -2,7 +2,7 @@
+ const std = @import("std");
+ const ple = @import("cuda_ple.zig");
+ pub fn warm(g: anytype, tokens: []const u32, from: usize, to: usize) void {
+-    if (!g.warm_ahead or (g.format != .nvfp4 and g.format != .fp8) or from >= to or to > tokens.len or from < g.hash.n - 1) return;
++    if (!g.warm_ahead or (g.format != .nvfp4 and g.format != .fp8 and g.format != .bf16) or from >= to or to > tokens.len or from < g.hash.n - 1) return;
+     var history: [ple.max_n]i64 = undefined;
+     const hist = history[0 .. g.hash.n - 1];
+     for (tokens[from - hist.len .. from], hist) |token, *h| h.* = token;
+diff --git a/zig/src/families/flashnext/cuda_ple_fp8.zig b/zig/src/families/flashnext/cuda_ple_fp8.zig
+--- a/zig/src/families/flashnext/cuda_ple_fp8.zig
++++ b/zig/src/families/flashnext/cuda_ple_fp8.zig
+@@ -59,6 +59,33 @@
+     }
+ };
+ 
++pub const Bf16Table = struct {
++    bytes: []const u8,
++    rows: usize,
++    width: usize,
++
++    pub fn init(weight: Tensor) Error!Bf16Table {
++        if (weight.rank != 2 or weight.dtype != .bf16 or weight.dim(0) == 0 or weight.dim(1) == 0)
++            return error.BadFp8Table;
++        const count = std.math.mul(usize, weight.dim(0), weight.dim(1)) catch return error.BadFp8Table;
++        const size = std.math.mul(usize, count, @sizeOf(u16)) catch return error.BadFp8Table;
++        if (weight.bytes.len != size) return error.BadFp8Table;
++        return .{ .bytes = weight.bytes, .rows = weight.dim(0), .width = weight.dim(1) };
++    }
++
++    pub fn gather(t: Bf16Table, ids: []const usize, out: []u16) Error!void {
++        const count = std.math.mul(usize, ids.len, t.width) catch return error.BadFp8Rows;
++        if (out.len != count or count > std.math.maxInt(usize) / @sizeOf(u16)) return error.BadFp8Rows;
++        for (ids) |id| if (id >= t.rows) return error.BadFp8Rows;
++        const dest = std.mem.sliceAsBytes(out);
++        if (overlaps(dest, t.bytes) or overlaps(dest, std.mem.sliceAsBytes(ids))) return error.AliasedFp8Rows;
++        const row_bytes = t.width * @sizeOf(u16);
++        for (ids, 0..) |id, row| {
++            @memcpy(dest[row * row_bytes ..][0..row_bytes], t.bytes[id * row_bytes ..][0..row_bytes]);
++        }
++    }
++};
++
+ fn overlaps(a: []const u8, b: []const u8) bool {
+     if (a.len == 0 or b.len == 0) return false;
+     const x = @intFromPtr(a.ptr);
+@@ -77,12 +104,20 @@
+     return switch (t.dtype) {
+         .u8 => .nvfp4,
+         .f8_e4m3 => .fp8,
++        .bf16 => .bf16,
+         else => error.UnexpectedTensor,
+     };
+ }
+ 
+ /// One shard's ModelOpt table (NVFP4 with E4M3 scales a 16 values, or FP8 rows) and its positional reader.
+ pub fn openShard(g: *ple.Ngram, file: *ple.Open, shard: usize, nested: bool, w: Tensor) !void {
++    if (g.format == .bf16) {
++        const table = try Bf16Table.init(w);
++        if (table.width != g.hash.dh) return error.UnexpectedTensor;
++        g.tables_bf16[shard] = table;
++        g.readers[shard] = ple_reader.Reader.initBf16(&file.file, file.io, table);
++        return;
++    }
+     if (g.format == .fp8) {
+         // Shards open in order and share the scale. The first file owns the LUT through Ngram.deinit.
+         const lut: *const Lut = if (shard == 0) blk: {
+diff --git a/zig/src/families/flashnext/cuda_ple_reader.zig b/zig/src/families/flashnext/cuda_ple_reader.zig
+--- a/zig/src/families/flashnext/cuda_ple_reader.zig
++++ b/zig/src/families/flashnext/cuda_ple_reader.zig
+@@ -10,7 +10,7 @@
+     io: std.Io,
+     codes_at: u64,
+     scales_at: u64,
+-    table: union(enum) { nvfp4: core.nvfp4_rows.Table, fp8: fp8.Table },
++    table: union(enum) { nvfp4: core.nvfp4_rows.Table, fp8: fp8.Table, bf16: fp8.Bf16Table },
+     pub fn init(file: *const core.safetensors.File, io: std.Io, table: core.nvfp4_rows.Table) Reader {
+         const base = @intFromPtr(file.map.memory.ptr);
+         return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.codes.ptr) - base, .scales_at = @intFromPtr(table.scales.ptr) - base, .table = .{ .nvfp4 = table } };
+@@ -19,11 +19,16 @@
+     pub fn initFp8(file: *const core.safetensors.File, io: std.Io, table: fp8.Table) Reader {
+         return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.codes.ptr) - @intFromPtr(file.map.memory.ptr), .scales_at = 0, .table = .{ .fp8 = table } };
+     }
++    /// A BF16 table has raw 2-byte rows and no scale bytes.
++    pub fn initBf16(file: *const core.safetensors.File, io: std.Io, table: fp8.Bf16Table) Reader {
++        return .{ .file = file.file, .io = io, .codes_at = @intFromPtr(table.bytes.ptr) - @intFromPtr(file.map.memory.ptr), .scales_at = 0, .table = .{ .bf16 = table } };
++    }
+     /// A row's codes, then its scales (empty for FP8).
+     pub fn spans(r: Reader, row: usize) [2]Span {
+         const codes: u64, const scales: u64 = switch (r.table) {
+             .nvfp4 => |t| .{ t.width / 2, t.width / 16 },
+             .fp8 => |t| .{ t.width, 0 },
++            .bf16 => |t| .{ t.width * 2, 0 },
+         };
+         return .{ .{ .at = r.codes_at + row * codes, .len = codes }, .{ .at = r.scales_at + row * scales, .len = scales } };
+     }
+@@ -37,6 +42,13 @@
+             .fp8 => |t| {
+                 if (row >= t.rows or out.len != t.width) return error.BadFp8Rows;
+                 if (overlap(dest, t.codes) or overlap(dest, std.mem.asBytes(t.lut))) return error.AliasedFp8Rows;
++            },
++            .bf16 => |t| {
++                if (row >= t.rows or out.len != t.width) return error.BadFp8Rows;
++                if (overlap(dest, t.bytes)) return error.AliasedFp8Rows;
++                const at = r.spans(row);
++                if (try r.file.readPositionalAll(r.io, dest, at[0].at) != dest.len) return error.PleShortRead;
++                return;
+             },
+         }
+         const at = r.spans(row);
+@@ -54,6 +66,7 @@
+                 try local.gather(&.{0}, out);
+             },
+             .fp8 => |t| fp8.decodeRow(t.lut, codes, out),
++            .bf16 => unreachable,
+         }
+     }
+     pub fn hint(r: Reader, row: usize) void {

@@ -45,7 +45,7 @@ elif ! nvidia-smi -L >/dev/null 2>&1; then warn "nvidia-smi failed: is the NVIDI
 docker info 2>/dev/null | grep -qi nvidia || warn "docker does not list an nvidia runtime; --gpus all may fail"
 
 PATCHES_HASH=$(image_hash)
-EXPECTED_PATCHES=11
+EXPECTED_PATCHES=12
 shopt -s nullglob
 _patch_files=(patches/*.patch)
 shopt -u nullglob
@@ -121,7 +121,7 @@ ARG TF_REF
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
-ARG EXPECTED_PATCHES=11
+ARG EXPECTED_PATCHES=12
 COPY patches /opt/tf-patches
 RUN cd /tensorfold && applied=0 && \
     for p in $(LC_ALL=C ls /opt/tf-patches/*.patch); do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; applied=$((applied + 1)); done && \
@@ -276,9 +276,109 @@ sys.exit(0 if d.get("target_layer_ids")==[19,23,27,31,35] and d.get("block_size"
   log "DFlash2 draft OK: $DRAFTER_DIR ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
 fi
 
+bf16_ngram_complete() {
+  [[ -s "$BF16_NGRAM_DIR/$BF16_NGRAM_EXTRACTED11_NAME" && ! -e "$BF16_NGRAM_DIR/$BF16_NGRAM_EXTRACTED11_NAME.tmp" ]] || return 1
+  local i
+  for i in $(seq -w 1 10); do
+    [[ -s "$BF16_NGRAM_RAW_DIR/model-000${i}-of-00033.safetensors" && ! -e "$BF16_NGRAM_RAW_DIR/model-000${i}-of-00033.safetensors.part" ]] || return 1
+  done
+  return 0
+}
+build_bf16_overlay() {
+  python3 -I - "$MODEL_DIR" "$BF16_NGRAM_RAW_DIR" "$BF16_NGRAM_DIR" "$BF16_NGRAM_EXTRACTED11_NAME" <<'PY'
+import json, pathlib, struct, sys
+
+fp8_dir = pathlib.Path(sys.argv[1]).resolve()
+raw_dir = pathlib.Path(sys.argv[2]).resolve()
+out_dir = pathlib.Path(sys.argv[3]).resolve()
+ext11_name = sys.argv[4]
+out_dir.mkdir(parents=True, exist_ok=True)
+
+bf16_pure = {f"model-{i:05d}-of-00033.safetensors" for i in range(1, 11)}
+for p in sorted(fp8_dir.iterdir()):
+    if p.name in ("model.safetensors.index.json", "config.json") or p.name in bf16_pure:
+        continue
+    tgt = out_dir / p.name
+    if tgt.is_symlink() and tgt.resolve() == p:
+        continue
+    if tgt.is_symlink():
+        tgt.unlink()
+    elif tgt.exists():
+        # Preserve an already-stripped local model-00011 if present, else replace non-matching files
+        if p.name == "model-00011-of-00033.safetensors":
+            continue
+        tgt.unlink()
+    tgt.symlink_to(p)
+
+for fn in sorted(bf16_pure):
+    src = raw_dir / fn
+    tgt = out_dir / fn
+    if tgt.is_symlink() and tgt.resolve() == src:
+        continue
+    if tgt.exists() or tgt.is_symlink():
+        tgt.unlink()
+    tgt.symlink_to(src)
+
+idx = json.loads((fp8_dir / "model.safetensors.index.json").read_text())
+wm = idx["weight_map"]
+wm.pop("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", None)
+for i in range(120, 128):
+    k = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"
+    if k not in wm:
+        sys.exit(f"missing expected key in FP8 index: {k}")
+    wm[k] = ext11_name
+idx_text = json.dumps(idx, indent=2) + "\n"
+idx_p = out_dir / "model.safetensors.index.json"
+if not idx_p.exists() or idx_p.read_text() != idx_text:
+    idx_p.write_text(idx_text)
+
+cfg = json.loads((fp8_dir / "config.json").read_text())
+q = cfg.get("quantization_config") or {}
+m = list(q.get("modules_to_not_convert") or [])
+for entry in (
+    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding",
+    "model.layers.1.ple.ple_embedding.ngram_embedding",
+):
+    if entry not in m:
+        m.append(entry)
+q["modules_to_not_convert"] = m
+cfg["quantization_config"] = q
+cfg_text = json.dumps(cfg, indent=2) + "\n"
+cfg_p = out_dir / "config.json"
+if not cfg_p.exists() or cfg_p.read_text() != cfg_text:
+    cfg_p.write_text(cfg_text)
+
+for test_fn, test_k in (
+    ("model-00001-of-00033.safetensors", "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"),
+    (ext11_name, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127.weight"),
+):
+    with open(out_dir / test_fn, "rb") as f:
+        hl = struct.unpack("<Q", f.read(8))[0]
+        h = json.loads(f.read(hl))
+        if h.get(test_k, {}).get("dtype") != "BF16":
+            sys.exit(f"{test_fn}:{test_k} is not BF16")
+print(f"overlay ready ({len(wm)} tensors, 128 BF16 ngram shards)")
+PY
+}
+
+if [[ "$BF16_NGRAM" == 1 ]]; then
+  if [[ "${BF16_NGRAM_FETCH:-0}" == 1 ]] && ! bf16_ngram_complete; then
+    mkdir -p "$BF16_NGRAM_RAW_DIR" "$BF16_NGRAM_DIR"
+    have_ng_gib=$(( $(dir_gib "$BF16_NGRAM_RAW_DIR") + $(dir_gib "$BF16_NGRAM_DIR") ))
+    need_ng_gib=$(( BF16_NGRAM_GIB - have_ng_gib )); (( need_ng_gib < 4 )) && need_ng_gib=4
+    ng_free=$(free_gb "$BF16_NGRAM_RAW_DIR") || die "cannot determine free disk space under BF16_NGRAM_RAW_DIR ($BF16_NGRAM_RAW_DIR)"
+    (( ng_free >= need_ng_gib )) || die "only ${ng_free} GiB free under $BF16_NGRAM_RAW_DIR; BF16 ngram needs ~${need_ng_gib} GiB (or set BF16_NGRAM=0)"
+    log "BF16 ngram shards incomplete: fetching 11 BF16 PLE shards from $BF16_NGRAM_REPO (~38.4 GiB kept, resumable)"
+    ./scripts/fetch.sh bf16-ngram "$BF16_NGRAM_RAW_DIR" "$BF16_NGRAM_DIR"
+  fi
+  bf16_ngram_complete || die "BF16 ngram shards missing in $BF16_NGRAM_RAW_DIR / $BF16_NGRAM_DIR: run scripts/fetch.sh bf16-ngram or set BF16_NGRAM=0"
+  ng_info=$(build_bf16_overlay 2>&1) || die "failed to assemble BF16 ngram overlay at $BF16_NGRAM_DIR: $ng_info"
+  log "BF16 ngram OK: $BF16_NGRAM_DIR ($ng_info)"
+fi
+
 stamp=$(weights_stamp)
 if [[ $REHASH -eq 0 && "$(cat "$VERIFIED_MARKER" 2>/dev/null)" == "$stamp" ]]; then
-  log "SHA-256 already verified for all 33 shards, tokenizers, and DFlash2 (same referent identity/size/mtime; --rehash checks again)"
+  log "SHA-256 already verified for all 33 shards, tokenizers$( [[ "$DFLASH2" == 1 ]] && echo ", DFlash2" )$( [[ "$BF16_NGRAM" == 1 ]] && echo ", and 128 BF16 ngram shards" ) (same referent identity/size/mtime; --rehash checks again)"
 else
   log "Hashing all 33 target shards (~56 GiB) + tiktoken.model + tokenizer-compat/tokenizer.json; this takes a minute"
   if ! (cd "$MODEL_DIR" && printf '%s\n' "$TARGET_SHA256_MANIFEST" | sha256sum -c --quiet -); then
@@ -302,9 +402,26 @@ else
       [[ "$got" == "$DRAFTER_SHA256" ]] || die "$DRAFTER_DIR/$DRAFTER_NAME SHA-256 is $got, not $DRAFTER_SHA256 ($DRAFTER_REPO@${DRAFTER_REV:0:12})"
     fi
   fi
+  if [[ "$BF16_NGRAM" == 1 ]]; then
+    log "Hashing BF16 ngram shards (00001..00010 + $BF16_NGRAM_EXTRACTED11_NAME, ~38.4 GiB)"
+    if ! (cd "$BF16_NGRAM_RAW_DIR" && printf '%s\n' "$BF16_NGRAM_SHA256_MANIFEST" | sha256sum -c --quiet -) || \
+       [[ "$(sha256sum "$BF16_NGRAM_DIR/$BF16_NGRAM_EXTRACTED11_NAME" | cut -d' ' -f1)" != "$BF16_NGRAM_EXTRACTED11_SHA256" ]]; then
+      if [[ "${BF16_NGRAM_FETCH:-0}" == 1 ]]; then
+        warn "BF16 ngram SHA-256 mismatch; repairing via scripts/fetch.sh bf16-ngram"
+        ./scripts/fetch.sh bf16-ngram "$BF16_NGRAM_RAW_DIR" "$BF16_NGRAM_DIR"
+        (cd "$BF16_NGRAM_RAW_DIR" && printf '%s\n' "$BF16_NGRAM_SHA256_MANIFEST" | sha256sum -c --quiet -) ||
+          die "BF16 ngram raw shards SHA-256 verification failed after repair"
+        [[ "$(sha256sum "$BF16_NGRAM_DIR/$BF16_NGRAM_EXTRACTED11_NAME" | cut -d' ' -f1)" == "$BF16_NGRAM_EXTRACTED11_SHA256" ]] ||
+          die "$BF16_NGRAM_EXTRACTED11_NAME SHA-256 verification failed after repair"
+      else
+        die "BF16 ngram SHA-256 verification failed in $BF16_NGRAM_RAW_DIR / $BF16_NGRAM_DIR"
+      fi
+    fi
+    build_bf16_overlay >/dev/null || die "failed to refresh BF16 ngram overlay after verification"
+  fi
   stamp=$(weights_stamp)
   printf '%s' "$stamp" > "$VERIFIED_MARKER"
-  log "SHA-256 OK: all 33 target shards, tokenizers$( [[ "$DFLASH2" == 1 ]] && echo ", and DFlash2 ${DRAFTER_SHA256:0:12}") verified"
+  log "SHA-256 OK: all 33 target shards, tokenizers$( [[ "$DFLASH2" == 1 ]] && echo ", DFlash2 ${DRAFTER_SHA256:0:12}" )$( [[ "$BF16_NGRAM" == 1 ]] && echo ", and 128 BF16 ngram shards" ) verified"
 fi
 prepared_state > "$PREPARED_MARKER"
 log "Done. Start the server with ./start.sh (port $PORT)."
