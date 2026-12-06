@@ -1,0 +1,29 @@
+title = "Qwen4-35B-A3B-FP8 DGX Spark TensorFold Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Pinned upstream SHA-256 weight/tarball manifests and commit SHAs in scripts/config.sh"
+condition = "AND"
+paths = [
+  '''^scripts/config\.sh$''',
+]
+regexTarget = "line"
+regexes = [
+  '''[0-9a-f]{64}  (model-[0-9]{5}-of-[0-9]{5}\.safetensors|tiktoken\.model|tokenizer-compat/\S+|config\.json|generation_config\.json|model\.safetensors\.index\.json|tokenizer_config\.json)''',
+  '''(MODEL_REV|BF16_NGRAM_REV|TF_REF|XGRAMMAR_REF|DRAFTER_REV)=.*['"]?[0-9a-f]{40}['"]?''',
+  '''(ZIG_SHA256|LIBJPEG_TURBO_SHA256|LIBWEBP_SHA256|DRAFTER_SHA256|BF16_NGRAM_SHARD11_RAW_SHA256|BF16_NGRAM_EXTRACTED11_SHA256)=.*['"]?[0-9a-f]{64}['"]?''',
+  '''@sha256:[0-9a-f]{64}''',
+]
+
+[[allowlists]]
+description = "Pinned official Gitleaks release archive SHA-256 in GitHub Actions workflows"
+condition = "AND"
+paths = [
+  '''^\.github/workflows/(ci|release)\.yml$''',
+]
+regexTarget = "line"
+regexes = [
+  '''GITLEAKS_SHA256:\s*['"]?[0-9a-f]{64}['"]?''',
+]
