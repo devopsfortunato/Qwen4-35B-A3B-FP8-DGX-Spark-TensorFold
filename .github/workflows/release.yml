@@ -73,16 +73,22 @@ jobs:
           "${RUNNER_TEMP}/gitleaks" git --config .gitleaks.toml --redact --verbose
           "${RUNNER_TEMP}/gitleaks" dir --config .gitleaks.toml --redact --verbose .
 
-      - name: Run shell, Python, LF, executable-bit, and patch checks
+      - name: Run shell, Python, AI-BOM, LF, executable-bit, and patch checks
         shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
         run: |
           set -euo pipefail
           for f in start.sh stop.sh scripts/*.sh; do
             bash -n "$f"
           done
-          shellcheck -x start.sh stop.sh scripts/fetch.sh scripts/prepare.sh
+          shellcheck -x start.sh stop.sh scripts/fetch.sh scripts/prepare.sh scripts/publish-container.sh
           shellcheck -s bash -e SC2034 scripts/banner.sh scripts/config.sh
           python3 -m py_compile tools/*.py
+          python3 tools/generate_aibom.py --deterministic --version "$TAG" -o /tmp/release-aibom.cdx.json
+          python3 tools/generate_aibom.py --deterministic --version "$TAG" -o /tmp/release-aibom-check.cdx.json
+          cmp -s /tmp/release-aibom.cdx.json /tmp/release-aibom-check.cdx.json
+          rm -f /tmp/release-aibom.cdx.json /tmp/release-aibom-check.cdx.json
           python3 - <<'PY'
           import pathlib, re, subprocess, sys
 
@@ -105,13 +111,20 @@ jobs:
               "CONTRIBUTING.md",
               "README.md",
               "CREDITS.md",
+              "NOTICE",
           ]
           for pattern in text_globs:
               for path in sorted(root.glob(pattern)):
                   if path.is_file() and b"\r" in path.read_bytes():
                       errors.append(f"CR/CRLF detected in {path.as_posix()}")
 
-          exec_scripts = ["start.sh", "stop.sh", "scripts/fetch.sh", "scripts/prepare.sh"]
+          exec_scripts = [
+              "start.sh",
+              "stop.sh",
+              "scripts/fetch.sh",
+              "scripts/prepare.sh",
+              "scripts/publish-container.sh",
+          ]
           ls_out = subprocess.check_output(["git", "ls-files", "-s", "--", *exec_scripts], text=True)
           modes = {parts[3]: parts[0] for line in ls_out.splitlines() if len(parts := line.split()) >= 4}
           for rel in exec_scripts:
@@ -141,6 +154,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout tag (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -294,7 +309,7 @@ jobs:
           print(f"Generated release-notes.md ({len(all_commits)} commits, prev_tag={prev_tag or 'none'}).")
           PY
 
-      - name: Build release archive and SHA256SUMS.txt
+      - name: Build release archive, AI-BOM, and SHA256SUMS.txt
         shell: bash
         env:
           TAG: ${{ needs.gate.outputs.tag }}
@@ -304,11 +319,25 @@ jobs:
           mkdir -p dist
           archive="${REPO_NAME}-${TAG}.tar.gz"
           git archive --format=tar.gz --prefix="${REPO_NAME}-${TAG}/" -o "dist/${archive}" "${TAG}"
+          python3 tools/generate_aibom.py --deterministic --version "${TAG}" -o dist/qwen4-spark-aibom.cdx.json
           (
             cd dist
-            sha256sum "${archive}" > SHA256SUMS.txt
+            sha256sum "${archive}" qwen4-spark-aibom.cdx.json > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
+
+      - name: Attest release archive and AI-BOM provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: |
+            dist/${{ github.event.repository.name }}-${{ needs.gate.outputs.tag }}.tar.gz
+            dist/qwen4-spark-aibom.cdx.json
+
+      - name: Attest release archive AI-BOM (CycloneDX 1.6)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+        with:
+          subject-path: dist/${{ github.event.repository.name }}-${{ needs.gate.outputs.tag }}.tar.gz
+          sbom-path: dist/qwen4-spark-aibom.cdx.json
 
       - name: Publish or update GitHub Release
         shell: bash
@@ -319,6 +348,7 @@ jobs:
         run: |
           set -euo pipefail
           archive="dist/${REPO_NAME}-${TAG}.tar.gz"
+          aibom="dist/qwen4-spark-aibom.cdx.json"
           if [[ "$TAG" == *-* ]]; then
             prerelease=true
           else
@@ -330,7 +360,7 @@ jobs:
               --title "$TAG" \
               --notes-file release-notes.md \
               --prerelease="$prerelease"
-            gh release upload "$TAG" "$archive" dist/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" "$archive" "$aibom" dist/SHA256SUMS.txt --clobber
           else
             extra_flags=()
             if [[ "$prerelease" == true ]]; then
@@ -338,7 +368,7 @@ jobs:
             else
               extra_flags+=(--latest)
             fi
-            gh release create "$TAG" "$archive" dist/SHA256SUMS.txt \
+            gh release create "$TAG" "$archive" "$aibom" dist/SHA256SUMS.txt \
               --title "$TAG" \
               --notes-file release-notes.md \
               "${extra_flags[@]}"

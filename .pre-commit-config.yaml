@@ -69,6 +69,11 @@ repos:
         language: system
         files: '\.sh$'
         types: [shell]
+      - id: executable-entrypoints
+        name: verify executable entrypoint scripts (100755)
+        entry: "bash -c 'for f in \"$@\"; do test -x \"$f\" || { echo \"missing +x bit on $f\" >&2; exit 1; }; done' --"
+        language: system
+        files: '^(start\.sh|stop\.sh|scripts/(fetch|prepare|publish-container)\.sh)$'
       - id: python-py-compile
         name: python3 -m py_compile
         entry: python3 -m py_compile

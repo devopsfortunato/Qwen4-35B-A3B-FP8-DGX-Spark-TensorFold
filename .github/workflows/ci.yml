@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck --version
-          shellcheck -x start.sh stop.sh scripts/fetch.sh scripts/prepare.sh
+          shellcheck -x start.sh stop.sh scripts/fetch.sh scripts/prepare.sh scripts/publish-container.sh
           shellcheck -s bash -e SC2034 scripts/banner.sh scripts/config.sh
 
       - name: Compile Python tools
@@ -91,6 +91,73 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m py_compile tools/*.py
+
+      - name: Verify deterministic CycloneDX 1.6 AI-BOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/generate_aibom.py --deterministic -o /tmp/aibom.cdx.json
+          python3 tools/generate_aibom.py --deterministic -o /tmp/aibom-check.cdx.json
+          cmp -s /tmp/aibom.cdx.json /tmp/aibom-check.cdx.json
+          python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          bom = json.loads(pathlib.Path("/tmp/aibom.cdx.json").read_text(encoding="utf-8"))
+          assert bom.get("bomFormat") == "CycloneDX", f"unexpected bomFormat: {bom.get('bomFormat')!r}"
+          assert bom.get("specVersion") == "1.6", f"unexpected specVersion: {bom.get('specVersion')!r}"
+          assert str(bom.get("serialNumber", "")).startswith("urn:uuid:"), "missing urn:uuid serialNumber"
+
+          comps = bom.get("components") or []
+          by_ref = {c["bom-ref"]: c for c in comps}
+          required_refs = {
+              "model:qwen4-35b-a3b-fp8",
+              "model:qwen4-35b-a3b-bf16-ngram-ple",
+              "model:qwen4-35b-a3b-dflash2",
+              "engine:tensorfold",
+              "lib:xgrammar",
+              "tool:zig",
+              "lib:libjpeg-turbo",
+              "lib:libwebp",
+              "lib:nvidia-libcublaslt",
+              "container:base-image",
+              "container:runtime-base-image",
+              "container:hf-xet-image",
+          }
+          missing = required_refs - set(by_ref)
+          assert not missing, f"missing expected AI-BOM components: {sorted(missing)}"
+          assert len(comps) == len(required_refs), f"expected {len(required_refs)} top-level components, got {len(comps)}"
+
+          prep_text = pathlib.Path("scripts/prepare.sh").read_text(encoding="utf-8")
+          m = re.search(r"^EXPECTED_PATCHES=(\d+)\s*$", prep_text, re.MULTILINE)
+          assert m, "could not parse EXPECTED_PATCHES from scripts/prepare.sh"
+          expected_patches = int(m.group(1))
+          tf = by_ref["engine:tensorfold"]
+          pedigree_patches = (tf.get("pedigree") or {}).get("patches") or []
+          patch_comps = tf.get("components") or []
+          assert len(pedigree_patches) == expected_patches, f"expected {expected_patches} pedigree patches, got {len(pedigree_patches)}"
+          assert len(patch_comps) == expected_patches, f"expected {expected_patches} patch file components, got {len(patch_comps)}"
+
+          all_refs = []
+          def walk(obj):
+              if isinstance(obj, dict):
+                  if "bom-ref" in obj:
+                      all_refs.append(obj["bom-ref"])
+                  for v in obj.values():
+                      walk(v)
+              elif isinstance(obj, list):
+                  for item in obj:
+                      walk(item)
+          walk(bom)
+          assert len(all_refs) == len(set(all_refs)), "duplicate bom-ref detected"
+          ref_set = set(all_refs)
+          for dep in bom.get("dependencies") or []:
+              assert dep["ref"] in ref_set, f"dangling dependency ref: {dep['ref']}"
+              for tgt in dep.get("dependsOn") or []:
+                  assert tgt in ref_set, f"dangling dependsOn ref: {tgt}"
+
+          print(f"Verified deterministic CycloneDX 1.6 AI-BOM ({len(comps)} top-level components, {len(all_refs)} unique bom-refs, {expected_patches} patches).")
+          PY
+          rm -f /tmp/aibom.cdx.json /tmp/aibom-check.cdx.json
 
       - name: Verify LF line endings and executable bits
         shell: bash
@@ -118,6 +185,7 @@ jobs:
               "CONTRIBUTING.md",
               "README.md",
               "CREDITS.md",
+              "NOTICE",
           ]
           checked = []
           root = pathlib.Path(".")
@@ -132,7 +200,13 @@ jobs:
               errors.append("No files matched LF verification globs")
 
           # 2. Verify executable mode (working tree + git index 100755) on entrypoint scripts.
-          exec_scripts = ["start.sh", "stop.sh", "scripts/fetch.sh", "scripts/prepare.sh"]
+          exec_scripts = [
+              "start.sh",
+              "stop.sh",
+              "scripts/fetch.sh",
+              "scripts/prepare.sh",
+              "scripts/publish-container.sh",
+          ]
           ls_out = subprocess.check_output(["git", "ls-files", "-s", "--", *exec_scripts], text=True)
           modes = {}
           for line in ls_out.splitlines():

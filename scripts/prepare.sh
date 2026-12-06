@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Prepare this Spark to serve Qwen4-35B-A3B-FP8 with TensorFold's Zig engine (tensorfold-native, one GPU):
 #   1. preflight: docker, the GPU, memory, disk
-#   2. the image: tensorfold-native built from TensorFold (TF_REPO at TF_REF) plus patches/*.patch with Zig, on
-#      NVIDIA's PyTorch container (kernels are embedded in the binary for sm_121), with libtfgrammar.so built from
-#      the same patched tree over xgrammar v0.2.8 (commit pinned), and JPEG/WebP decoders (libjpeg-turbo 3.1.4.1,
-#      libwebp 1.6.0).
+#   2. the image: 3-layer 786.7 MB zero-shell Chainguard glibc-dynamic runtime (0 CVEs) carrying tensorfold-native
+#      built from TensorFold (TF_REPO at TF_REF) plus patches/*.patch with Zig (kernels embedded for sm_121),
+#      libtfgrammar.so over xgrammar v0.2.8, JPEG/WebP decoders (libjpeg-turbo 3.1.4.1, libwebp 1.6.0), and
+#      libcublasLt.so.13 (CUDA EULA Attachment A). Pulls PREBUILT_IMAGE when set (unless BUILD_LOCAL=1 or --rebuild).
 #   3. the target checkpoint in MODEL_DIR (Qwen/Qwen4-35B-A3B-FP8 @ pinned revision) and DFlash2 drafter in DRAFTER_DIR
 #      (RadixArk/Qwen4-35B-A3B-Dflash2 @ pinned revision), fetched by scripts/fetch.sh when incomplete. Validates
 #      config.json, model.safetensors.index.json, tokenizer-compat/*, dflash_config, and verifies SHA-256 of all 33
@@ -60,30 +60,59 @@ free_gb() {
   echo "$out"
 }
 DOCKER_ROOT=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
-need_img=0; [[ $REBUILD -eq 0 && "$built_hash" == "$PATCHES_HASH" ]] || need_img=$IMAGE_FREE_GB
+use_prebuilt=0
+if [[ $REBUILD -eq 0 && "${BUILD_LOCAL:-0}" != 1 && -n "${PREBUILT_IMAGE:-}" ]]; then
+  use_prebuilt=1
+fi
+need_img=0
+if [[ $REBUILD -eq 1 || "$built_hash" != "$PATCHES_HASH" ]]; then
+  if [[ $use_prebuilt -eq 1 ]]; then
+    need_img=$PREBUILT_IMAGE_FREE_GB
+  else
+    need_img=$IMAGE_FREE_GB
+  fi
+fi
 have=$(free_gb "$DOCKER_ROOT") || die "cannot determine free disk space under Docker's root ($DOCKER_ROOT)"
 (( have >= need_img )) || die "only ${have} GB free under Docker's root ($DOCKER_ROOT); the image needs ~${need_img} GB"
 log "Disk: ${have} GB free under Docker's root"
 
 if [[ $REBUILD -eq 1 || "$built_hash" != "$PATCHES_HASH" ]]; then
-  docker image inspect "$BASE_IMAGE" >/dev/null 2>&1 && [[ $REBUILD -eq 0 ]] || { log "Pulling base image $BASE_IMAGE"; docker pull "$BASE_IMAGE"; }
-  log "Building $IMAGE (TensorFold ${TF_REF:0:12} from $TF_REPO, Zig $ZIG_VERSION, patches $PATCHES_HASH)"
-  ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
-  trap 'rm -rf -- "$ctx"' EXIT
-  mkdir -p "$ctx/patches"
-  compgen -G 'patches/*.patch' >/dev/null && cp -- patches/*.patch "$ctx/patches/"
-  nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
-  # shellcheck disable=SC2086  # DOCKER_BUILD_ARGS is a list of flags on purpose
-  docker build ${DOCKER_BUILD_ARGS:-} ${nocache[@]+"${nocache[@]}"} -t "$IMAGE" --build-arg BASE_IMAGE="$BASE_IMAGE" \
-    --build-arg TF_REPO="$TF_REPO" --build-arg TF_REF="$TF_REF" \
-    --build-arg ZIG_VERSION="$ZIG_VERSION" --build-arg ZIG_SHA256="$ZIG_SHA256" \
-    --build-arg LIBJPEG_TURBO_VERSION="$LIBJPEG_TURBO_VERSION" --build-arg LIBJPEG_TURBO_SHA256="$LIBJPEG_TURBO_SHA256" \
-    --build-arg LIBWEBP_VERSION="$LIBWEBP_VERSION" --build-arg LIBWEBP_SHA256="$LIBWEBP_SHA256" \
-    --build-arg XGRAMMAR_REPO="$XGRAMMAR_REPO" --build-arg XGRAMMAR_TAG="$XGRAMMAR_TAG" --build-arg XGRAMMAR_REF="$XGRAMMAR_REF" \
-    --build-arg NATIVE_FP_DECODE="$NATIVE_FP_DECODE" --build-arg PATCHES_HASH="$PATCHES_HASH" \
-    --build-arg EXPECTED_PATCHES="$EXPECTED_PATCHES" \
-    -f - "$ctx" <<'DOCKERFILE'
+  if [[ $use_prebuilt -eq 1 ]]; then
+    log "Pulling prebuilt slim image $PREBUILT_IMAGE"
+    if command -v hf >/dev/null 2>&1 && hf containers --help >/dev/null 2>&1; then
+      hf containers pull "$PREBUILT_IMAGE"
+    else
+      docker pull "$PREBUILT_IMAGE"
+    fi
+    pulled_patches=$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$PREBUILT_IMAGE" 2>/dev/null || true)
+    pulled_kernels=$(docker image inspect -f '{{index .Config.Labels "tf.kernels"}}' "$PREBUILT_IMAGE" 2>/dev/null || true)
+    [[ "$pulled_patches" == "$PATCHES_HASH" && "$pulled_kernels" == embedded ]] ||
+      die "prebuilt image $PREBUILT_IMAGE failed label verification (tf.patches=${pulled_patches:-<empty>}, expected ${PATCHES_HASH}; tf.kernels=${pulled_kernels:-<empty>}, expected embedded); set BUILD_LOCAL=1 or run scripts/prepare.sh --rebuild"
+    docker tag "$PREBUILT_IMAGE" "$IMAGE"
+    log "Tagged prebuilt image $PREBUILT_IMAGE as $IMAGE (patches $PATCHES_HASH)"
+  else
+    docker image inspect "$BASE_IMAGE" >/dev/null 2>&1 && [[ $REBUILD -eq 0 ]] || { log "Pulling builder base image $BASE_IMAGE"; docker pull "$BASE_IMAGE"; }
+    docker image inspect "$RUNTIME_BASE_IMAGE" >/dev/null 2>&1 && [[ $REBUILD -eq 0 ]] || { log "Pulling runtime base image $RUNTIME_BASE_IMAGE"; docker pull "$RUNTIME_BASE_IMAGE"; }
+    log "Building $IMAGE (TensorFold ${TF_REF:0:12} from $TF_REPO, Zig $ZIG_VERSION, patches $PATCHES_HASH, runtime $RUNTIME_BASE_IMAGE)"
+    ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
+    trap 'rm -rf -- "$ctx"' EXIT
+    mkdir -p "$ctx/patches"
+    compgen -G 'patches/*.patch' >/dev/null && cp -- patches/*.patch "$ctx/patches/"
+    nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
+    # shellcheck disable=SC2086  # DOCKER_BUILD_ARGS is a list of flags on purpose
+    docker build ${DOCKER_BUILD_ARGS:-} ${nocache[@]+"${nocache[@]}"} -t "$IMAGE" \
+      --build-arg BASE_IMAGE="$BASE_IMAGE" \
+      --build-arg RUNTIME_BASE_IMAGE="$RUNTIME_BASE_IMAGE" \
+      --build-arg TF_REPO="$TF_REPO" --build-arg TF_REF="$TF_REF" \
+      --build-arg ZIG_VERSION="$ZIG_VERSION" --build-arg ZIG_SHA256="$ZIG_SHA256" \
+      --build-arg LIBJPEG_TURBO_VERSION="$LIBJPEG_TURBO_VERSION" --build-arg LIBJPEG_TURBO_SHA256="$LIBJPEG_TURBO_SHA256" \
+      --build-arg LIBWEBP_VERSION="$LIBWEBP_VERSION" --build-arg LIBWEBP_SHA256="$LIBWEBP_SHA256" \
+      --build-arg XGRAMMAR_REPO="$XGRAMMAR_REPO" --build-arg XGRAMMAR_TAG="$XGRAMMAR_TAG" --build-arg XGRAMMAR_REF="$XGRAMMAR_REF" \
+      --build-arg NATIVE_FP_DECODE="$NATIVE_FP_DECODE" --build-arg PATCHES_HASH="$PATCHES_HASH" \
+      --build-arg EXPECTED_PATCHES="$EXPECTED_PATCHES" \
+      -f - "$ctx" <<'DOCKERFILE'
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
+ARG RUNTIME_BASE_IMAGE=cgr.dev/chainguard/glibc-dynamic@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3
 FROM ${BASE_IMAGE} AS codecs
 ARG LIBJPEG_TURBO_VERSION
 ARG LIBJPEG_TURBO_SHA256
@@ -108,6 +137,21 @@ RUN apt-get update && \
     cp -a /tmp/build-webp/libwebpdecoder.so.3* /opt/codecs/lib/ && \
     cp "/tmp/libwebp-${LIBWEBP_VERSION}/COPYING" /opt/codecs/doc/libwebp-BSD-3-Clause.txt && \
     rm -rf /tmp/libjpeg-turbo* /tmp/build-jpeg /tmp/libwebp* /tmp/build-webp
+
+FROM ${BASE_IMAGE} AS cuda_runtime
+RUN mkdir -p /out-cuda/usr/local/cuda/lib64 /out-cuda/usr/share/doc/nvidia-cuda-eula && \
+    cublas_real=$(readlink -f /usr/local/cuda/targets/sbsa-linux/lib/libcublasLt.so.13) && \
+    cublas_base=$(basename "$cublas_real") && \
+    test -s "$cublas_real" && \
+    cp -a "$cublas_real" "/out-cuda/usr/local/cuda/lib64/${cublas_base}" && \
+    ln -s "${cublas_base}" /out-cuda/usr/local/cuda/lib64/libcublasLt.so.13 && \
+    if [ -f /usr/share/doc/libcublas-13-3/copyright ]; then \
+      cp -a /usr/share/doc/libcublas-13-3/copyright /out-cuda/usr/share/doc/nvidia-cuda-eula/copyright; \
+    elif [ -f /usr/local/cuda/EULA.txt ]; then \
+      cp -a /usr/local/cuda/EULA.txt /out-cuda/usr/share/doc/nvidia-cuda-eula/copyright; \
+    else \
+      echo "missing NVIDIA CUDA EULA copyright file" >&2; exit 1; \
+    fi
 
 FROM ${BASE_IMAGE} AS build
 ARG ZIG_VERSION
@@ -147,28 +191,39 @@ RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --sha
 RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
     for f in LICENSE LICENSE.md LICENSES NOTICE THIRD_PARTY_NOTICES.md; do \
       if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done
-
-FROM ${BASE_IMAGE}
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
-COPY --from=build /opt/tensorfold /opt/tensorfold
 COPY --from=codecs /opt/codecs/lib/ /opt/tensorfold/native/lib/
 COPY --from=codecs /opt/codecs/doc/ /opt/tensorfold/share/doc/tensorfold/LICENSES-codecs/
-RUN ln -s /opt/tensorfold/native/bin/tensorfold-native /usr/local/bin/tensorfold-native
+RUN mkdir -p /out-app/opt/tensorfold /out-app/usr/local/bin && \
+    cp -a /opt/tensorfold/native /opt/tensorfold/share /out-app/opt/tensorfold/ && \
+    ln -s /opt/tensorfold/native/bin/tensorfold-native /out-app/usr/local/bin/tensorfold-native && \
+    test -x /out-app/opt/tensorfold/native/bin/tensorfold-native && \
+    test -s /out-app/opt/tensorfold/native/lib/libtfgrammar.so && \
+    test ! -e /out-app/opt/tensorfold/fatbin
+
+FROM ${RUNTIME_BASE_IMAGE}
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    CUDA_CACHE_PATH=/cache/nv \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu \
+    PATH=/opt/tensorfold/native/bin:/usr/local/bin:/usr/bin:/bin
+COPY --from=cuda_runtime /out-cuda /
+COPY --from=build /out-app /
 ARG PATCHES_HASH
-LABEL tf.patches=${PATCHES_HASH} tf.kernels=embedded
-ENV CUDA_CACHE_PATH=/cache/nv
+LABEL tf.patches=${PATCHES_HASH} \
+      tf.kernels=embedded \
+      tf.runtime=chainguard-glibc-dynamic
 WORKDIR /workspace
+ENTRYPOINT []
 DOCKERFILE
-  rm -rf -- "$ctx"; trap - EXIT
+    rm -rf -- "$ctx"; trap - EXIT
+  fi
 else
   log "Image $IMAGE already built with patches $PATCHES_HASH"
 fi
-docker run --rm --network none --entrypoint /bin/sh "$IMAGE" -c \
-  'test -x /opt/tensorfold/native/bin/tensorfold-native && test -s /opt/tensorfold/native/lib/libtfgrammar.so && /opt/tensorfold/native/bin/tensorfold-native serve --help >/dev/null' ||
-  die "$IMAGE failed binary/grammar smoke check (rebuild with scripts/prepare.sh --rebuild)"
-log "Image $IMAGE: tensorfold-native, libtfgrammar.so, kernel set present"
+docker run --rm --network none --entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" \
+  serve --help >/dev/null ||
+  die "$IMAGE failed binary smoke check (rebuild with scripts/prepare.sh --rebuild)"
+log "Image $IMAGE: tensorfold-native, libtfgrammar.so, kernel set present (zero-shell Chainguard runtime)"
 
 target_complete() {
   [[ -s "$MODEL_DIR/config.json" && -s "$MODEL_DIR/generation_config.json" && \

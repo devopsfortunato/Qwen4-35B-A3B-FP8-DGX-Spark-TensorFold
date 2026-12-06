@@ -106,6 +106,10 @@ TF_REF="${TF_REF:-3d0b1b5043a04b595c9ec5241af0f731054613df}"
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3@sha256:2140e699b3beaf7f96a0081fd9c9406bc3832b435cdb60dfa2d261f7d2f34a1c}"
+RUNTIME_BASE_IMAGE="${RUNTIME_BASE_IMAGE:-cgr.dev/chainguard/glibc-dynamic@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3}"
+HF_CONTAINER_REPO="${HF_CONTAINER_REPO:-cr.hf.co/devopsfortunato/qwen4-35b-a3b-spark-tensorfold}"
+PREBUILT_IMAGE="${PREBUILT_IMAGE:-}"
+BUILD_LOCAL="${BUILD_LOCAL:-0}"
 LIBJPEG_TURBO_VERSION=3.1.4.1
 LIBJPEG_TURBO_SHA256=ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022
 LIBWEBP_VERSION=1.6.0
@@ -121,7 +125,7 @@ image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     LC_ALL=C cat patches/*.patch 2>/dev/null
     sed -n "/<<'DOCKERFILE'/,/^DOCKERFILE\$/p" scripts/prepare.sh
-    echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE jpeg-$LIBJPEG_TURBO_VERSION-$LIBJPEG_TURBO_SHA256 webp-$LIBWEBP_VERSION-$LIBWEBP_SHA256 xgrammar-$XGRAMMAR_TAG-$XGRAMMAR_REF native-fp-$NATIVE_FP_DECODE"
+    echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE $RUNTIME_BASE_IMAGE jpeg-$LIBJPEG_TURBO_VERSION-$LIBJPEG_TURBO_SHA256 webp-$LIBWEBP_VERSION-$LIBWEBP_SHA256 xgrammar-$XGRAMMAR_TAG-$XGRAMMAR_REF native-fp-$NATIVE_FP_DECODE"
   ) | sha256sum | cut -c1-12
 }
 CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-a3b-tf}"
@@ -217,7 +221,10 @@ MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
 KERNEL_CACHE="${KERNEL_CACHE:-$HOME/.cache/tensorfold-qwen4}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/qwen4-35b-a3b-tf}"
 LOG_DIR="${LOG_DIR:-$HOME/.cache/tensorfold-qwen4/logs}"
+# Local multi-stage build needs ~40 GB under Docker's root (NVIDIA CUDA/PyTorch builder + build cache);
+# pulling a prebuilt slim 786.7 MB Chainguard runtime image via PREBUILT_IMAGE only needs ~2 GB.
 IMAGE_FREE_GB="${IMAGE_FREE_GB:-40}"
+PREBUILT_IMAGE_FREE_GB="${PREBUILT_IMAGE_FREE_GB:-2}"
 PREPARED_MARKER="$STATE_DIR/prepared"
 VERIFIED_MARKER="$STATE_DIR/verified"
 

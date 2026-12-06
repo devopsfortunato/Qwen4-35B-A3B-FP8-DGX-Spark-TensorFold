@@ -63,11 +63,23 @@ Model files (local folders; not included in this repository or its image)
   Both folders are mounted read-only into the container; nothing of them is copied, modified or redistributed by this project.
 
 Third-party software in the image
-  The image scripts/prepare.sh builds is based on NVIDIA's PyTorch container nvcr.io/nvidia/pytorch:26.07-py3. The NVIDIA
-  software in it is governed by the NVIDIA Software License Agreement
-  (https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/) and the Product-Specific
-  Terms for NVIDIA AI Products (https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/),
-  which the container prints at every start; by running the image you accept them. This project's Apache-2.0 license covers its own
-  work only, not the software in the image.
+  scripts/prepare.sh uses NVIDIA's PyTorch container nvcr.io/nvidia/pytorch:26.07-py3 as a multi-stage builder only
+  and produces a 3-layer zero-shell runtime image based on Chainguard glibc-dynamic
+  (cgr.dev/chainguard/glibc-dynamic, Apache License, Version 2.0 / Wolfi packages).
+
+  NVIDIA CUDA cuBLASLt runtime library (libcublasLt.so.13)
+    The runtime image includes NVIDIA's redistributable shared library libcublasLt.so.13 (libcublasLt.so.13.6.0.2,
+    loaded via dlopen when VISION=1) from the NVIDIA CUDA Toolkit under Attachment A (Redistributable Code) of the
+    NVIDIA Software License Agreement / CUDA Toolkit End User License Agreement (EULA v13.5,
+    https://docs.nvidia.com/cuda/eula/index.html), together with NVIDIA's copyright and license notice installed at
+    /usr/share/doc/nvidia-cuda-eula/copyright inside the image.
+
+  The NVIDIA software used in the builder stage and the redistributed libcublasLt.so.13 runtime library are governed
+  by the NVIDIA Software License Agreement
+  (https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/), the CUDA Toolkit
+  EULA v13.5 (https://docs.nvidia.com/cuda/eula/index.html), and the Product-Specific Terms for NVIDIA AI Products
+  (https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/); by running
+  the image you accept them. This project's Apache-2.0 license covers its own work only, not third-party software in
+  the image.
 
 See CREDITS.md for everyone this project builds on.
