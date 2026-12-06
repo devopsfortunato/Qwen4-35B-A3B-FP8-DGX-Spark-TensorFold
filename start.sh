@@ -5,8 +5,10 @@
 # Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                         # 1,048,576-token window, fp8 KV, BF16 ngram PLE, DFlash2 drafts
+#   ./start.sh                         # 1,048,576-token window, 4 streams, 12 GiB cache, fp8 KV, BF16 ngram PLE, DFlash2
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
+#   PRESET=512k ./start.sh restart     # 512K x 4 + 36 GiB prompt cache (best multi-session concurrent TTFT)
+#   PRESET=1m-2x ./start.sh restart    # 1M x 2 + 36 GiB prompt cache (full 1M window for 1-2 heavy sessions)
 #   ./start.sh restart --parallel 1 --context 262144
 #   CONTEXT=262144 ./start.sh restart  # a shorter window leaves memory for more streams or the prompt cache
 #   PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache (~97 GiB at 1M window)
@@ -15,9 +17,9 @@
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
-#   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT, THINKING_BUDGET, THINKING_RESERVE,
-#            LOOP_GUARD, TOOL_THINK_CLOSE, PROMPT_CACHE_GIB, DRAFTS, DRAFTER, KV_DTYPE, BF16_NGRAM,
-#            VISION, VISION_URLS, VISION_MAX_IMAGES, VISION_IMAGE_TOKENS,
+#   serving  PRESET (default | 512k | 1m-2x), CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT,
+#            THINKING_BUDGET, THINKING_RESERVE, LOOP_GUARD, TOOL_THINK_CLOSE, PROMPT_CACHE_GIB, DRAFTS, DRAFTER,
+#            KV_DTYPE, BF16_NGRAM, VISION, VISION_URLS, VISION_MAX_IMAGES, VISION_IMAGE_TOKENS,
 #            TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
 #   files    MODEL_DIR, BF16_NGRAM_RAW_DIR, BF16_NGRAM_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, NATIVE_FP_DECODE, CONTAINER_NAME
@@ -37,6 +39,7 @@ case "${1:-}" in
 esac
 for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }; done
 
+[[ "$PRESET" =~ ^(default|512k|1m-2x)$ ]] || die "PRESET is default, 512k or 1m-2x, not $PRESET"
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576 (the model's window), not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
@@ -92,6 +95,7 @@ EFF_NAME=$(arg_value --name); [[ -n "$EFF_NAME" ]] || EFF_NAME="$SERVED_NAME"
 EFF_CTX=$(arg_value --context)
 EFF_PAR=$(arg_value --parallel)
 EFF_KV=$(arg_value --kv-cache)
+EFF_CACHE=$(arg_value --prompt-cache-gib)
 EFF_D2=$DFLASH2; has_flag --no-drafts && EFF_D2=0
 AUTH_CURL=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || AUTH_CURL=(-H "Authorization: Bearer $TENSORFOLD_API_KEY")
 API_HOST="$EFF_HOST"; [[ "$EFF_HOST" == 0.0.0.0 || "$EFF_HOST" == "::" ]] && API_HOST=127.0.0.1
@@ -110,8 +114,8 @@ source ./scripts/banner.sh
 echo
 banner
 printf '\n%s  Mia'"'"'s TensorFold Start Script%s\n' "$M" "$R"
-printf '%s  %s · %s at once · %s-token window · %s KV · %s PLE · drafts %s · port %s%s\n\n' "$D" "$MODEL_LABEL" \
-  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "$( [[ "$BF16_NGRAM" == 1 ]] && echo BF16 || echo FP8 )" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )" "$EFF_PORT" "$R"
+printf '%s  %s · %s at once · %s-token window · %s KV · %s GiB cache · %s PLE · drafts %s · port %s%s\n\n' "$D" "$MODEL_LABEL" \
+  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "${EFF_CACHE:-auto}" "$( [[ "$BF16_NGRAM" == 1 ]] && echo BF16 || echo FP8 )" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )" "$EFF_PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -438,7 +442,7 @@ cat <<EOF
     API      http://${IP:-<spark-address>}:$EFF_PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
     Model    $SERVE_MODEL_HOST_DIR ($QUANT_LABEL)
-    Window   $EFF_CTX tokens · $EFF_PAR at once · $EFF_KV KV · drafts $( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )
+    Window   $EFF_CTX tokens · $EFF_PAR at once · $EFF_KV KV · ${EFF_CACHE:-auto} GiB cache · drafts $( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart
     Stop     ./stop.sh

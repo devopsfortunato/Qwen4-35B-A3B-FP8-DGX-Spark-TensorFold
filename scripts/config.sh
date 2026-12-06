@@ -129,9 +129,20 @@ CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-a3b-tf}"
 SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
-CONTEXT="${CONTEXT:-1048576}"
+# Optional serving preset (sets defaults for CONTEXT, PARALLEL and PROMPT_CACHE_GIB; explicit env/CLI values still win):
+#   default : 1M x 4 streams, 12 GiB prompt cache (full native 1M window + 4-way concurrency)
+#   512k    : 512K x 4 streams, 36 GiB prompt cache (best multi-session concurrent TTFT; 22+ warm GDN checkpoints)
+#   1m-2x   : 1M x 2 streams, 36 GiB prompt cache (full 1M window + 36 GiB checkpoint cache for 1-2 sessions)
+PRESET="${PRESET:-default}"
+case "$PRESET" in
+  default) _preset_ctx=1048576; _preset_par=4; _preset_cache=12 ;;
+  512k)    _preset_ctx=524288;  _preset_par=4; _preset_cache=36 ;;
+  1m-2x)   _preset_ctx=1048576; _preset_par=2; _preset_cache=36 ;;
+  *)       _preset_ctx=1048576; _preset_par=4; _preset_cache=12 ;;
+esac
+CONTEXT="${CONTEXT:-$_preset_ctx}"
 # Highest safe parallel stream count on a 121 GiB Spark at CONTEXT=1048576 (FP8 KV: 4 x 13.64 GiB + 37.72 GiB model).
-PARALLEL="${PARALLEL:-4}"
+PARALLEL="${PARALLEL:-$_preset_par}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 # DRAFTS=1 drafts with DRAFTER; 0 passes --no-drafts.
 DRAFTS="${DRAFTS:-1}"
@@ -165,10 +176,10 @@ THINKING_BUDGET="${THINKING_BUDGET:-}"
 THINKING_RESERVE="${THINKING_RESERVE:-}"
 LOOP_GUARD="${LOOP_GUARD:-0}"
 TOOL_THINK_CLOSE="${TOOL_THINK_CLOSE:-0}"
-# Explicit 12 GiB prompt cache cap (~900k FP8 tokens) + 8 GiB OS reserve keeps 4 x 1M FP8 streams + weights + cache
-# at <=104.3 GiB (112.3 GiB incl. reserve) on a 121.6 GiB Spark, leaving strong headroom while keeping parallel
-# multi-session prefix caching hot. Override via PROMPT_CACHE_GIB / TENSORFOLD_MEMORY_RESERVE_GIB if desired.
-PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-12}"
+# Default 12 GiB prompt cache cap (~900k FP8 tokens) for 1M x 4, or 36 GiB under PRESET=512k / PRESET=1m-2x, plus
+# 8 GiB OS reserve keeps weights + lanes + cache comfortably inside a 121.6 GiB Spark. Override via PROMPT_CACHE_GIB.
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-$_preset_cache}"
+unset _preset_ctx _preset_par _preset_cache
 # generation_config.json: do_sample=true, temperature=1.0, top_p=0.95, top_k=20.
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TOP_P="${TOP_P:-0.95}"

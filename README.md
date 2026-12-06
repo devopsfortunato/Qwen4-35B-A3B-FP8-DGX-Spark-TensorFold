@@ -77,6 +77,8 @@ Override settings with environment variables or a `.env` file next to `start.sh`
 
 ```bash
 ./start.sh restart                           # restart (validates args & capacity before stopping)
+PRESET=512k ./start.sh restart               # 512K x 4 + 36 GiB prompt cache (best multi-session TTFT)
+PRESET=1m-2x ./start.sh restart              # 1M x 2 + 36 GiB prompt cache (full 1M window, 1-2 sessions)
 BF16_NGRAM=0 ./start.sh restart              # use bundled FP8 PLE (~56 GiB disk, skips BF16 ngram shards)
 PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache (~97 GiB at 1M window)
 DRAFTS=0 ./start.sh restart                  # disable speculative drafting (--no-drafts)
@@ -89,12 +91,31 @@ curl -s http://<spark-address>:8888/health
 - `DRY_RUN=1 ./start.sh` prints the `docker run` command without creating, stopping, or starting anything.
 - Extra arguments pass straight to `tensorfold-native serve` (`./start.sh restart --context 262144`).
 
+### Multi-session agent workloads (best concurrent TTFT)
+
+The default `1M × 4` config (`PRESET=default`) statically reserves `4 × 13.64 GiB = 54.56 GiB` for the four `1M`-token lanes, which caps the remaining prompt cache at `~14–16 GiB` even if `PROMPT_CACHE_GIB` is raised. Because 30 of Qwen4's 40 layers are recurrent Gated DeltaNet layers, resuming after a small edit near the end of a `150K–440K` prompt requires rewinding to a recent saved checkpoint; under `2–3` concurrent long agent sessions, a `12 GiB` cache can evict intermediate checkpoints and trigger long cold re-prefills.
+
+For multi-session coding agents where `512K` per session is plenty, use `PRESET=512k` (or put `PRESET=512k` in `.env`):
+
+```bash
+PRESET=512k ./start.sh restart
+```
+
+| Preset | `CONTEXT` | `PARALLEL` | `PROMPT_CACHE_GIB` | Static lane KV (`fp8`) | Best for |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `default` | `1048576` | `4` | `12` | `54.56 GiB` (`13.64`/lane) | Full native `1M` window with 4 concurrent streams |
+| `512k` | `524288` | `4` | `36` | `27.76 GiB` (`6.94`/lane) | **Multi-session coding agents** — frees `~27 GiB` so the full `36 GiB` checkpoint cache sticks (works with `VISION=1` too) |
+| `1m-2x` | `1048576` | `2` | `36` | `27.28 GiB` (`13.64`/lane) | `1–2` concurrent sessions that still need the full `1M` window plus a `36 GiB` prompt cache |
+
+Explicit `CONTEXT`, `PARALLEL`, or `PROMPT_CACHE_GIB` values still override the selected preset (for example, `PRESET=512k PROMPT_CACHE_GIB=32 ./start.sh restart`).
+
 ## Configuration
 
 All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them from the environment (`PARALLEL=2 ./start.sh restart`) or from `.env` (the environment wins):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `PRESET` | `default` | `default` (`1M × 4`, `12 GiB` cache), `512k` (`512K × 4`, `36 GiB` cache), or `1m-2x` (`1M × 2`, `36 GiB` cache); explicit `CONTEXT`/`PARALLEL`/`PROMPT_CACHE_GIB` win |
 | `MODEL_DIR` | `$HOME/models/hf/Qwen4-35B-A3B-FP8` | FP8 checkpoint folder |
 | `BF16_NGRAM` | `1` | `1`: stream unquantized BF16 n-gram PLE shards (default); `0`: bundled FP8 PLE |
 | `BF16_NGRAM_DIR` | `$HOME/models/hf/Qwen4-35B-A3B-FP8-bf16ngram` | assembled BF16 n-gram overlay mounted at `/models/qwen4` when `BF16_NGRAM=1` |
