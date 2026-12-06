@@ -8,6 +8,27 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-06
+
+### Performance
+
+- **Blackwell `sm_121` Decode Optimizations (`patches/0013-decode-dflash-nvfp4-hc-cuts.patch`):**
+  - On-device `nvfp4` quantization of DFlash2's private 5-layer drafter + private proposal `lm_head` (`434.6 MiB` arena, `-80 MiB` GPU UMA vs `v1.0.0`, target model weights 100% unmodified BF16/FP8; configurable via `TF_FLASHNEXT_DFLASH_QUANT=nvfp4|fp8g|hybrid|bf16`).
+  - Calibrated per-stream DFlash2 chain-confidence cuts (`1:0.40, 2:0.45, 3:0.58, 4:0.70` when unset) matching Blackwell GB10 MoE row costs.
+  - Bit-exact 1-wave decode kernels (`tf_hc_down_dec16/32`, fused `tf_hc_upmix_dec16/32`), `O(P/32)` warp-collective `plan_kernel`, 33-block `tf_route_logits_few`, zero-recapture settle graphs (`WINDOW_GRAPH_PARITY=1`, `GRAPH_TAIL=1`), parallel `.pread` + `GATHER_EARLY=1`, and pinned DFlash2 ingest staging (`0` SASS spills).
+- **Blackwell `sm_121` Prefill Optimizations (`patches/0014-prefill-async-ple-qsa-hmma-hcn-one2.patch`):**
+  - Single-pass 11-warp `fn_hcn_down_one2` (`144` regs, `0` spills, `-169 GB` DRAM @ 128K).
+  - BF16 Tensor-Core `fn_qsa_scores_hmma` (`108` regs, `0` spills) replacing scalar FMA QSA indexer scoring (`+20%` @ 256K, `+41.6%` @ 900K).
+  - Blackwell native `e4m3x2` FP8 KV8 widening, async double-buffered PLE chunk pipeline (eliminating `warmAhead` chunk stalls), and `WORLD==1` zero-slice skip in `fn_hc_writeback_slices` (`-41 GB` DRAM @ 128K).
+- **Build (`scripts/prepare.sh`):** Bumped `EXPECTED_PATCHES=14` across host verification and Dockerfile build stage.
+
+### Verification (DGX Spark, `BF16_NGRAM=1`, `PRESET=default`, vs `v1.0.0`)
+
+- **Multi-stream decode (`tools/bench_streams.py`, `1 / 2 / 4` streams):** Prose **`60.9 / 111.4 / 200.8 tok/s`** (**`+16.7% / +13.1% / +10.0%`**); Code **`55.5 / 104.4 / 181.2 tok/s`** (**`+20.1% / +18.4% / +10.2%`**).
+- **Cold prefill:** `bench_streams` `4K–64K` **`4,086 / 4,480 / 4,555 / 4,669 / 4,641 tok/s`** (**`+2.8%` to `+12.1%`**); `llm_context_benchmarks` `256K` prose **`4,152.6 pp`** (**`+20.2%`**, `62.8 s` vs `75.4 s`) and `256K` code **`4,065.4 pp`** (**`+19.0%`**, `61.1 s` vs `72.7 s`).
+- **`1M` needle recall (`tools/needle.py`, `60%` depth, `3/3 PASS`):** `200K` **`47.31 s`** (`+15.7%`), `512K` **`137.56 s`** (`+28.8%`), `900K` **`293.26 s`** (**`+41.6%` / `-121.9 s` saved**); total Stage 5 wall `-2m50s`.
+- **Zero Quality Drift:** `tool-eval-bench 3.0.0` Hard **`91/100`** (`190/208 pts`, exact match, `-40 s`), `sixcat-eval v0.9.0` **`75.8%`** (6/6 categories exact match, `5` trunc vs `6`, `37.2 tok/s` `+7.5%`), `chronos-bench v0.2.0` (`chronos-rubric-2.3`, `77` tests) **`80/100`** (`19/29` areas @ `100%`, TTFT `-48.0%`, mean decode `+25.0%`), `prompt_reuse` **PASS `99.3%`**, `coder_audit` **PASS**, `exact.py` & `exact.py --pad 3k` **PASS**.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added
@@ -39,5 +60,6 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   - Prefix cache reuse: **`99.3%–99.5%`** warm hit rate (`0.22–0.23 s` warm prefill), **`0.0%`** bust control.
   - DFlash2 & concurrent batch parity: **`100%` bit-exact**.
 
-[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/releases/tag/v1.0.0
