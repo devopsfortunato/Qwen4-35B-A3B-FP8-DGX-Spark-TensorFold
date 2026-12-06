@@ -12,10 +12,10 @@
 </p>
 
 <p align="center">
-  <img src="docs/benchmarks-bf16-ngram.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8 + BF16 n-gram PLE (v1.1.0)" width="760">
+  <img src="docs/benchmarks-bf16-ngram.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8 + BF16 n-gram PLE (v1.2.0)" width="760">
 </p>
 
-Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** with **unquantized BF16 n-gram PLE** (from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)) on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, commit `3d0b1b50`) plus `patches/0001`–`0014` in NVIDIA's PyTorch container, with structured output and tool calling (`libtfgrammar.so`).
+Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** with **unquantized BF16 n-gram PLE** (from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)) on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, commit `3d0b1b50`) plus `patches/0001`–`0014` in a 3-layer **786.7 MB zero-shell Chainguard `glibc-dynamic` runtime (`0` CVEs)** (31.2× smaller than the `24.58 GB` NVIDIA PyTorch builder base), with structured output and tool calling (`libtfgrammar.so`).
 
 - **Model:** hybrid Gated DeltaNet + GQA mixture-of-experts (`qwen4_moe`).
   - 35B parameters total, 3B active, plus 20B n-gram embedding (PLE) and 2B MTP.
@@ -61,12 +61,15 @@ Measured on a single DGX Spark (`121.6 GiB` unified memory, `CONTEXT=1048576`, `
   - `tools/prompt_reuse.py 30000 4 --other`: **PASS** — Turn 0 cold `31,568` tok (`7.04 s` vs `7.62 s`), Turns 1–4 with interleaved other conversation cached **`99.3%`** (`0.22–0.24 s` prefill).
   - `coder_audit.py`: **`TOOLS: PASS`** (single, parallel `['read_file', 'grep_search']`, multi-turn round-trip) and **`CACHE: HEALTHY`** (`99.3%–99.5%` warm hits, `0.0%` bust control).
   - DFlash2 speculative decoding & concurrent batch exactness (`tools/exact.py`, `tools/exact.py --pad 3k`): **PASS** (`463` / `510` drafts accepted, `6/6` baseline hashes identical across serial, `--no-drafts`, and 4-wide concurrent execution).
+- **`v1.2.0` `786.7 MB` Chainguard `0`-CVE 6-Stage Verification (apples-to-apples vs `24.58 GB` `v1.1.0`):**
+  - **100.00% token-for-token identical quality (`0` token diff across 13.9M+ tokens):** `tool-eval-bench 3.0.0` Hard **`91/100`** (`190/208 pts`, `51,867` ctok), `sixcat-eval v0.9.0` **`75.8%`** (`6/6` categories exact, `347,231` ctok), `chronos-bench v0.2.0` **`80/100`** (`123/154 pts`, `19/29` @ `100%`, `13,407,751` total tok), `1M` Needle **`3/3 PASS`** (`47.42 s` / `136.93 s` / `298.38 s`), `prompt_reuse` **PASS (`99.3%`)**, `coder_audit` **PASS (`3/3` tools, `99.3%–99.5%` cache)**, `exact.py` & `--pad 3k` **PASS (`6/6` bit-identical SHAs)**, and live `VISION=1` JPEG/WebP verified.
+  - **Container & Telemetry:** **`786.7 MB`** (`505.9 MB` gzipped, **`31.2×` smaller**), **`7` packages** (vs `886`), **`0` CVEs** (down from `716`: `14C/119H`), zero shell, `65.0 s` boot (`37.64 GiB` model, `12.0 GiB` cache, `8` `.so` files mapped on host `libcuda.so.580.178.04`, `0 MiB` swap growth), `bench_streams` prose `60.1 / 109.4 / 197.1 tok/s`, code `54.6 / 102.6 / 178.3 tok/s`, `64K` prefill `4,641 tok/s` (`0.0%` delta), total 6-stage wall `7,600 s` vs `7,519 s` (`+1.08%`).
 
 ## Requirements
 
 - An **NVIDIA DGX Spark** (or another GB10 system with 128 GB of unified memory, `aarch64`), with nothing else large in memory.
 - Docker with the NVIDIA Container Toolkit, and your user in the `docker` group.
-- ~40 GB free under Docker's root for the image, plus ~56.1 GiB (`60.2 GB`) for the FP8 checkpoint, ~38.4 GiB for the default BF16 n-gram PLE shards (omit with `BF16_NGRAM=0`), and ~0.8 GiB for the DFlash2 draft model.
+- ~2 GB free under Docker's root when pulling a prebuilt slim image (`PREBUILT_IMAGE`), or ~40 GB when building locally from source (`BUILD_LOCAL=1` / default when `PREBUILT_IMAGE` is unset), plus ~56.1 GiB (`60.2 GB`) for the FP8 checkpoint, ~38.4 GiB for the default BF16 n-gram PLE shards (omit with `BF16_NGRAM=0`), and ~0.8 GiB for the DFlash2 draft model.
 
 ## Quick start
 
@@ -145,6 +148,36 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `TOP_P` | `0.95` | default top-p |
 | `TOP_K` | `20` | default top-k |
 | `PORT` | `8888` | HTTP server port |
+| `RUNTIME_BASE_IMAGE` | `cgr.dev/chainguard/glibc-dynamic@sha256:4f076ea9...` | digest-pinned zero-shell Chainguard `linux/arm64` runtime base (`0` CVEs) |
+| `HF_CONTAINER_REPO` | `cr.hf.co/devopsfortunato/qwen4-35b-a3b-spark-tensorfold` | Hugging Face Xet OCI container registry repository |
+| `PREBUILT_IMAGE` | unset | optional digest-pinned `cr.hf.co/...@sha256:...` image to pull instead of building locally (`tf.patches` and `tf.kernels=embedded` verified) |
+| `BUILD_LOCAL` | `0` | set `1` to force a local multi-stage Docker build even when `PREBUILT_IMAGE` is set |
+
+## Container Runtime, Supply Chain & SBOM / AI-BOM
+
+- **3-layer Xet-friendly `786.7 MB` `0`-CVE runtime:** `scripts/prepare.sh` compiles `tensorfold-native` (with `sm_121` kernels embedded), `libtfgrammar.so`, and JPEG/WebP codecs inside the pinned `nvcr.io/nvidia/pytorch:26.07-py3` builder stage and packages only three runtime layers onto digest-pinned `cgr.dev/chainguard/glibc-dynamic` (zero shell, 7 packages, `0` CVEs vs `716` CVEs / `24.58 GB` baseline):
+  1. Chainguard `glibc-dynamic` (`~10.28 MB`)
+  2. Immutable CUDA Attachment-A layer (`~612 MB`: concrete `libcublasLt.so.13.6.0.2` + `libcublasLt.so.13` symlink + `/usr/share/doc/nvidia-cuda-eula/copyright` for `VISION=1`)
+  3. Fast-changing app layer (`~164 MB`: `/opt/tensorfold/native` + `/opt/tensorfold/share`, omitting dead-weight `fatbin/`)
+- **Using a prebuilt slim image:** Set `PREBUILT_IMAGE` to a digest-pinned image from `cr.hf.co/devopsfortunato/qwen4-35b-a3b-spark-tensorfold` (`~2 GB` disk needed; uses `hf containers pull` if available, else `docker pull`, and verifies `tf.patches` + `tf.kernels=embedded`):
+
+```bash
+PREBUILT_IMAGE="cr.hf.co/devopsfortunato/qwen4-35b-a3b-spark-tensorfold@sha256:<digest>" ./start.sh
+BUILD_LOCAL=1 ./start.sh   # force local multi-stage build
+```
+
+- **Publishing, SBOM & CVE gating (`scripts/publish-container.sh`):** Builds and verifies the 3-layer Chainguard image, generates SPDX + CycloneDX SBOMs (`syft v1.57.2`), enforces a zero High/Critical CVE gate (`grype v0.122.1 --fail-on high`), pushes Xet-compatible uncompressed OCI layers to `cr.hf.co/devopsfortunato/qwen4-35b-a3b-spark-tensorfold`, optionally signs and attests with keyless Cosign, and uploads SBOMs + digest to the GitHub Release:
+
+```bash
+DRY_RUN=1 ./scripts/publish-container.sh --tag v1.2.0
+./scripts/publish-container.sh --tag v1.2.0
+```
+
+- **Deterministic CycloneDX 1.6 Recipe + AI-BOM (`tools/generate_aibom.py`):** Stdlib-only generator covering all pinned Hugging Face model shards (target FP8, BF16 n-gram PLE overlay, DFlash2), TensorFold + all `patches/*.patch` SHA-256 digests, build/runtime base images, `libcublasLt.so.13`, and `HF_CONTAINER_REPO`. Generated and attested automatically in `.github/workflows/release.yml`:
+
+```bash
+python3 tools/generate_aibom.py --deterministic -o dist/qwen4-spark-aibom.cdx.json
+```
 
 ## Checks
 

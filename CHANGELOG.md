@@ -8,6 +8,33 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-06
+
+### Security & Container Hardening
+
+- **3-Layer `786.7 MB` Zero-Shell Chainguard Runtime (`0` CVEs, `31.2×` smaller):**
+  - Switched the final stage of `scripts/prepare.sh` from `nvcr.io/nvidia/pytorch:26.07-py3` (`24.58 GB`, `886` packages, `716` unique CVEs including `14` Critical and `119` High) to digest-pinned `cgr.dev/chainguard/glibc-dynamic@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3` (**`786.7 MB`** uncompressed / **`505.9 MB`** gzipped, **`-96.8%`**, **`7` packages**, **`0` CVEs** `0C/0H/0M/0L`, zero shell).
+  - Structured into three Xet-friendly layers: (1) Chainguard `glibc-dynamic` (`~10.28 MB`), (2) immutable CUDA Attachment-A layer (`~612 MB`: concrete `libcublasLt.so.13.6.0.2` staged without glob dereferencing + relative `libcublasLt.so.13` symlink + `/usr/share/doc/nvidia-cuda-eula/copyright` for `VISION=1`), and (3) fast-changing app layer (`~164 MB`: `/opt/tensorfold/native` + `/opt/tensorfold/share` + `/usr/local/bin/tensorfold-native`, dropping `60.1 MB` of dead-weight `fatbin/`).
+  - Updated `scripts/prepare.sh` binary smoke check for zero-shell execution (`--entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" serve --help`) and included `$RUNTIME_BASE_IMAGE` in `image_hash()`.
+  - Added NVIDIA CUDA Toolkit EULA v13.5 Attachment A redistribution notice for `libcublasLt.so.13` and Chainguard runtime attribution to `NOTICE`.
+
+### Supply Chain, Xet Registry & AI-BOM
+
+- **Prebuilt Slim Pull (`scripts/config.sh`, `scripts/prepare.sh`):** Added `HF_CONTAINER_REPO` (`cr.hf.co/devopsfortunato/qwen4-35b-a3b-spark-tensorfold`), optional digest-pinned `PREBUILT_IMAGE` pull path (`hf containers pull` when available else `docker pull`, requiring only `~2 GB` disk via `PREBUILT_IMAGE_FREE_GB=2` and enforcing `tf.patches` + `tf.kernels=embedded` label verification), and `BUILD_LOCAL=1` override.
+- **Container Publisher & Vulnerability Gate (`scripts/publish-container.sh`):** Builds and verifies the 3-layer Chainguard image from `scripts/prepare.sh`'s embedded Dockerfile, downloads SHA-256-pinned `syft v1.57.2` and `grype v0.122.1`, emits `dist/image.spdx.json` and `dist/image.cdx.json`, fails on any High/Critical CVE (`--fail-on high`), pushes Xet-compatible uncompressed OCI layers (`:<tag>`, `:main-<ref>-<hash>`, `:latest`), captures `dist/CONTAINER_DIGEST.txt`, optionally signs/attests with keyless Cosign, and uploads artifacts to the GitHub Release (with `DRY_RUN=1` support).
+- **Deterministic CycloneDX 1.6 Recipe + AI-BOM (`tools/generate_aibom.py`):** Zero-dependency Python stdlib generator covering all 3 pinned Hugging Face model checkpoints, TensorFold + all 14 `patches/*.patch` SHA-256 digests, builder and runtime base images, `libcublasLt.so.13`, and `HF_CONTAINER_REPO` (`12` top-level components, `85` unique `bom-ref`s, `130` hash entries; validated with `0` errors against official CycloneDX 1.6 JSON Schema).
+- **CI/CD & GitHub Attestations (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.pre-commit-config.yaml`):** Added `scripts/publish-container.sh` to `bash -n`, `shellcheck -x`, and `100755` checks; added deterministic AI-BOM verification in CI; generated and published `dist/qwen4-spark-aibom.cdx.json` in `SHA256SUMS.txt` and GitHub Releases; added pinned `actions/attest` (`v4.2.2`) provenance and CycloneDX 1.6 SBOM attestations.
+
+### Verification (DGX Spark, 6-Stage Apples-to-Apples: `786.7 MB` Chainguard `0`-CVE vs `24.58 GB` `v1.1.0`)
+
+- **100.00% Token-for-Token Identical Quality (`0` token diff across 13.9M+ tokens):**
+  - `tool-eval-bench 3.0.0` Hard Mode (`104` scenarios): **`91/100`** (`190/208 pts`, `89P/12Pt/3F`, `51,867` ctok / `604,950` total — `0` tok diff).
+  - `sixcat-eval v0.9.0` (`challenge-v2`, `120` items, strict): **`75.8%`** (`6/6` categories exact, `5` trunc / `6` loops, `347,231` ctok — `0` tok diff).
+  - `chronos-bench v0.2.0` (`chronos-rubric-2.3`, `77` tests): **`80/100`** (`123/154 pts`, `19/29` @ `100%`, `100.0%` abstention F1, `149,757` ctok / `13,407,751` total — `0` tok diff).
+  - `1M` Needle Recall (`tools/needle.py`, `60%` depth): **`3/3 PASS`** (`200K` `47.42 s`, `512K` `136.93 s`, `900K` `298.38 s`).
+  - Prefix cache, tools, exactness & vision: `prompt_reuse` **PASS (`99.3%`)**, `coder_audit` **PASS (`3/3` tools, `99.3%–99.5%` cache, `0.0%` bust)**, `tools/exact.py` & `--pad 3k` **PASS (`6/6` SHAs bit-identical, `463` & `510` drafts)**, live `VISION=1` JPEG & WebP verified.
+- **Runtime & Throughput:** Loaded in **`65.0 s`** (`37.64 GiB` model, `12.0 GiB` prompt cache, `8` `.so` files mapped via host `libcuda.so.580.178.04`, `0 MiB` swap growth); `bench_streams` prose **`60.1 / 109.4 / 197.1 tok/s`**, code **`54.6 / 102.6 / 178.3 tok/s`**, `64K` prefill **`4,641 tok/s`** (`0.0%` delta), total 6-stage wall `7,600 s` vs `7,519 s` (`+1.08%`).
+
 ## [1.1.0] - 2026-12-06
 
 ### Performance
@@ -60,6 +87,7 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   - Prefix cache reuse: **`99.3%–99.5%`** warm hit rate (`0.22–0.23 s` warm prefill), **`0.0%`** bust control.
   - DFlash2 & concurrent batch parity: **`100%` bit-exact**.
 
-[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/releases/tag/v1.0.0
