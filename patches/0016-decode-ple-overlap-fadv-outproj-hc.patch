@@ -1,0 +1,610 @@
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index b8cd1cb0..87f8fc6b 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -156,9 +156,10 @@ static __device__ __forceinline__ void gdn_rows(
+     const size_t sbase = (size_t)hv * DV * DK;
+     float s[4][4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i];
++    for (int j = 0; j < 4; ++j) {
++        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(row0 + j) * DK + lane * 4);
++        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
++    }
+     float kk[4], qq[4], vv[4], g = 0.0f, beta = 0.0f;
+     auto load = [&](int r, float (&k_)[4], float (&q_)[4], float (&v_)[4], float& g_, float& b_) {
+         const float4 k4 = *reinterpret_cast<const float4*>(kn + ((size_t)r * NK + hk) * DK + lane * 4);
+@@ -209,8 +210,7 @@ static __device__ __forceinline__ void gdn_rows(
+     }
+ #pragma unroll
+     for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
++        *reinterpret_cast<float4*>(state_out + sbase + (size_t)(row0 + j) * DK + lane * 4) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
+@@ -238,16 +238,16 @@ static __device__ __forceinline__ void gdn_rows_late(
+     const unsigned first = *ctl & 0xffffu, np = *ctl >> 16;
+     float s[4][4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) s[j][i] = state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i];
++    for (int j = 0; j < 4; ++j) {
++        const float4 sv = *reinterpret_cast<const float4*>(state_in + sbase + (size_t)(row0 + j) * DK + lane * 4);
++        s[j][0] = sv.x; s[j][1] = sv.y; s[j][2] = sv.z; s[j][3] = sv.w;
++    }
+     const unsigned total = np + (unsigned)rows;
+     for (unsigned p = 0; p < total; ++p) {
+         if (p == np && (int)np > store_above) {
+ #pragma unroll
+             for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-                for (int i = 0; i < 4; ++i) state_in[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
++                *reinterpret_cast<float4*>(state_in + sbase + (size_t)(row0 + j) * DK + lane * 4) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+         }
+         const size_t lr = (first + p) % (unsigned)log_rows;
+         const float4 k4 = *reinterpret_cast<const float4*>(log + (lr * NK + hk) * DK + lane * 4);
+@@ -283,8 +283,7 @@ static __device__ __forceinline__ void gdn_rows_late(
+     }
+ #pragma unroll
+     for (int j = 0; j < 4; ++j)
+-#pragma unroll
+-        for (int i = 0; i < 4; ++i) state_out[sbase + (size_t)(row0 + j) * DK + lane * 4 + i] = s[j][i];
++        *reinterpret_cast<float4*>(state_out + sbase + (size_t)(row0 + j) * DK + lane * 4) = make_float4(s[j][0], s[j][1], s[j][2], s[j][3]);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_late(
+diff --git a/zig/kernels/cuda/route_rows.cu b/zig/kernels/cuda/route_rows.cu
+index 3f6dc10e..a6d1c950 100644
+--- a/zig/kernels/cuda/route_rows.cu
++++ b/zig/kernels/cuda/route_rows.cu
+@@ -135,20 +135,21 @@ __device__ __forceinline__ void hc_down_body(
+   constexpr int STAGES = 3;
+   constexpr int STAGE = BM * 128;
+   extern __shared__ __align__(128) unsigned char buf[];
+-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++  const int tid = threadIdx.x, lane = tid & 31;
+   const int g8 = lane >> 2, t4 = lane & 3;
+   const int KG = K / 64;
+   const int slice = static_cast<int>(blockIdx.z);
+   const int per = KG / 8;
+   const int g0 = slice * per;
+-  const int n8 = static_cast<int>(blockIdx.x) * 3 + warp;
++  const int n8 = static_cast<int>(blockIdx.x);
+   const bool valid = n8 * 8 < N;
+   const uint2* wp = W + static_cast<size_t>(n8 >> 3) * KG * 1024 + (n8 & 7) * 128 + lane;
+ 
+   auto stage = [&](int s) { return buf + s * STAGE; };
+   auto load_x = [&](int s, int g) {
+     unsigned char* p = stage(s);
+-    for (int c = tid; c < BM * 8; c += 96) {
++#pragma unroll
++    for (int c = tid; c < BM * 8; c += 32) {
+       const int r = c >> 3, ch = c & 7, row = min(r, M - 1);
+       cp16z(p + r * 128 + swz<8>(r, ch) * 16,
+             NORM + static_cast<size_t>(row) * K + g * 64 + ch * 8, r < M);
+@@ -176,7 +177,7 @@ __device__ __forceinline__ void hc_down_body(
+ 
+   auto step = [&](int it, uint2 (&cur)[4], uint2 (&nxt)[4]) {
+     wait<STAGES - 2>();
+-    __syncthreads();
++    __syncwarp();
+     const int next = it + STAGES - 1;
+     if (next < per) load_x(next % STAGES, g0 + next);
+     commit();
+@@ -336,13 +337,13 @@ __device__ __forceinline__ void hc_upmix_body(
+ 
+ }  // namespace tf_hc_dec
+ 
+-extern "C" __global__ void __launch_bounds__(96) tf_hc_down_dec16(
++extern "C" __global__ void __launch_bounds__(32) tf_hc_down_dec16(
+     const __nv_bfloat16* __restrict__ NORM, const uint2* __restrict__ W,
+     float* __restrict__ PART, int M, int N, int K) {
+   tf_hc_dec::hc_down_body<1>(NORM, W, PART, M, N, K);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(96) tf_hc_down_dec32(
++extern "C" __global__ void __launch_bounds__(32) tf_hc_down_dec32(
+     const __nv_bfloat16* __restrict__ NORM, const uint2* __restrict__ W,
+     float* __restrict__ PART, int M, int N, int K) {
+   tf_hc_dec::hc_down_body<2>(NORM, W, PART, M, N, K);
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index c221a50e..b7957cb6 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -304,7 +304,7 @@ pub const Lane = struct {
+         const rows_t = (m + bm - 1) / bm;
+         const hm = halfModeIndex(w.mode);
+         // fuse_split_n: a cluster call this wide on the fused form (row tile 64: the fused instance), one block a tile
+-        const fs = l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and hm != null;
++        const fs = ((l.fuse_split_n != 0 and w.n >= l.fuse_split_n) or (w.mode == .bf16 and p.sk >= 4 and w.n >= 1024 and (p.bm == 16 or p.bm == 32))) and p.cluster and hm != null;
+         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
+         const half = (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
+         const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];
+diff --git a/zig/src/cuda/route_rows.zig b/zig/src/cuda/route_rows.zig
+index e3fa92cb..efba7103 100644
+--- a/zig/src/cuda/route_rows.zig
++++ b/zig/src/cuda/route_rows.zig
+@@ -91,7 +91,7 @@ pub const RouteRows = struct {
+         if (m == 0 or m > 32 or n == 0 or k % 512 != 0) return error.RowShape;
+         const wide_m = m > 16;
+         const bm: u32 = if (wide_m) 32 else 16;
+-        const n_tiles: u32 = @intCast((n + 23) / 24);
++        const n_tiles: u32 = @intCast((n + 7) / 8);
+         var a: launch_.Args = .{};
+         a.add(norm);
+         a.add(w);
+@@ -101,7 +101,7 @@ pub const RouteRows = struct {
+         a.add(@as(i32, @intCast(k)));
+         try launch_.launch(g.hc_down_dec[@intFromBool(wide_m)], .{
+             .grid = .{ .x = n_tiles, .y = 1, .z = 8 },
+-            .block = .{ .x = 96 },
++            .block = .{ .x = 32 },
+             .shared = 3 * bm * 128,
+         }, s, &a);
+     }
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 9040b2b5..2d0554cc 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -521,7 +521,7 @@ pub fn Pass(comptime Tri: type) type {
+             }
+             const emb = s.hostEmb(n);
+             const xs = s.hostXs(n);
+-            const need_xs = self.m.layers[ple_layer].key.native == null or self.m.layers[ple_layer].val.native == null;
++            const need_xs = self.m.layers.len <= ple_layer or self.m.layers[ple_layer].key.native == null or self.m.layers[ple_layer].val.native == null;
+             var gather: Gather = .{ .ngram = self.m.ngram, .history = self.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = self.io, .lanes = self.lanes, .skip_xs = !need_xs };
+             var thread: ?std.Thread = if (self.prepared or self.staged) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
+             defer if (thread) |th| th.join();
+@@ -547,36 +547,89 @@ pub fn Pass(comptime Tri: type) type {
+                     if (self.pending != null) try self.writeback(0, n);
+                     try self.pleBlock(lw, ids);
+                 }
+-                if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
+-                    try hc.writebackNorm(self, lw.attn_hc, 0, n);
+-                    try hc.readoutNative(self, lw.attn_hc, 0, n);
+-                } else {
+-                    try self.writeback(0, n);
+-                    try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
+-                }
+-                if (self.hooks.taps) |t| if (layer > 0) try t.at(self.stream, layer - 1, s.h, n);
+-                self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
+-                if (lw.linear) {
+-                    try self.gdnBlock(lw, layer, wt.linearIndex(layer), keep);
+-                } else {
+-                    try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
+-                }
+-                if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
+-                const was_zero = self.zero_slices;
+-                const sl = zs.slices(was_zero, s.cap, n, self.out_slices);
+-                const wb_slices: usize = if (was_zero) 1 else sl.count;
+-                self.zero_slices = false;
+-                if (layer + 1 == self.m.layers.len and self.unreadTail()) break; // head(.none) reads none of these rows
+-                if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
+-                    try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, wb_slices);
+-                    try hc.readoutNative(self, lw.mlp_hc, 0, n);
+-                } else {
+-                    try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, wb_slices);
+-                    try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
++                if (try self.runLayerBody(lw, layer, keep)) break;
++            }
++            try self.head(logits_host);
++        }
++
++        fn runLayerBody(self: *Self, lw: *const Layer, layer: usize, keep: LayerKeep) !bool {
++            const s = self.s;
++            const n = self.rows;
++            if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
++                try hc.writebackNorm(self, lw.attn_hc, 0, n);
++                try hc.readoutNative(self, lw.attn_hc, 0, n);
++            } else {
++                try self.writeback(0, n);
++                try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
++            }
++            if (self.hooks.taps) |t| if (layer > 0) try t.at(self.stream, layer - 1, s.h, n);
++            self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
++            if (lw.linear) {
++                try self.gdnBlock(lw, layer, wt.linearIndex(layer), keep);
++            } else {
++                try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
++            }
++            if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
++            const was_zero = self.zero_slices;
++            const sl = zs.slices(was_zero, s.cap, n, self.out_slices);
++            const wb_slices: usize = if (was_zero) 1 else sl.count;
++            self.zero_slices = false;
++            if (layer + 1 == self.m.layers.len and self.unreadTail()) return true;
++            if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
++                try self.tri.hcWritebackNorm(s.h, s.h, s.pss, s.part, s.inj, s.dummy, s.dummy, lw.mlp_hc.scale.ptr, s.norm, eps, sl.stride, n, dims, streams, 4, 1, 1, wb_slices);
++                try hc.readoutNative(self, lw.mlp_hc, 0, n);
++            } else {
++                try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, wb_slices);
++                try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
++            }
++            try self.moeBlockKeep(lw, keep);
++            try self.moeAdds(layer, keep);
++            self.pending = layer;
++            return false;
++        }
++
++        /// Graph split part 1: embed + layers [0, ple_layer) with zero PLE dependency so host gathers PLE while GPU executes Layer 0.
++        pub fn chunkPrePle(self: *Self, ids: []const u32, pos0: usize) !void {
++            const s = self.s;
++            const n = ids.len;
++            if (n == 0 or n > s.cap) return error.UnexpectedTensor;
++            if (self.lanes.len > 0) {
++                if (self.hooks.logits != .all or self.hooks.keep != null or self.hooks.streams != 0 or self.hooks.moe_add != null) return error.UnexpectedTensor;
++                try batch_lanes.checkLanes(self.lanes, n);
++            } else if (pos0 + n > self.seq.cap) return error.UnexpectedTensor;
++            self.rows = n;
++            self.pos0 = pos0;
++            self.pending = null;
++            self.pending_f32 = false;
++            if (self.m.table_dense) {
++                try self.tri.embedDense(s.ids, self.m.table_w, s.h, dims, streams, n);
++            } else {
++                try self.tri.embed(s.ids, self.m.table_w, self.m.table_s, self.m.table_b, s.h, dims, streams, n);
++            }
++            try @import("cuda_media.zig").inject(self.seq.media, self.lanes, self.stream, s.h, self.pos0, n);
++            const split = @min(ple_layer, self.m.layers.len);
++            for (self.m.layers[0..split], 0..) |*lw, layer| {
++                const keep: LayerKeep = if (self.hooks.keep) |kp| kp.layers[layer] else .{};
++                if (try self.runLayerBody(lw, layer, keep)) return;
++            }
++        }
++
++        /// Graph split part 2: PLE writeback + pleBlock + layers [ple_layer, N) + head, after s.ple_emb upload has been queued.
++        pub fn chunkPostPle(self: *Self, ids: []const u32, pos0: usize, logits_host: ?[]u8) !void {
++            const n = ids.len;
++            self.rows = n;
++            self.pos0 = pos0;
++            self.pending = if (ple_layer > 0) ple_layer - 1 else null;
++            const prev_keep: LayerKeep = if (ple_layer > 0) (if (self.hooks.keep) |kp| kp.layers[ple_layer - 1] else .{}) else .{};
++            self.pending_f32 = if (ple_layer > 0) (self.addAt(ple_layer - 1) != null or prev_keep.moe_branch != 0) else false;
++            const split = @min(ple_layer, self.m.layers.len);
++            for (self.m.layers[split..], split..) |*lw, layer| {
++                const keep: LayerKeep = if (self.hooks.keep) |kp| kp.layers[layer] else .{};
++                if (layer == ple_layer) {
++                    if (self.pending != null) try self.writeback(0, n);
++                    try self.pleBlock(lw, ids);
+                 }
+-                try self.moeBlockKeep(lw, keep);
+-                try self.moeAdds(layer, keep);
+-                self.pending = layer;
++                if (try self.runLayerBody(lw, layer, keep)) break;
+             }
+             try self.head(logits_host);
+         }
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 2a31c42c..ae06bae9 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -410,6 +410,7 @@ pub const Ngram = struct {
+                 var o = try Open.load(gpa, io, path);
+                 errdefer o.close(gpa);
+                 if (@import("builtin").os.tag != .windows) std.posix.madvise(o.file.map.memory.ptr, o.file.map.memory.len, std.posix.MADV.RANDOM) catch {};
++                if (@import("builtin").os.tag == .linux) _ = std.os.linux.fadvise(o.file.file.handle, 0, 0, std.os.linux.POSIX_FADV.RANDOM);
+                 try g.files.append(gpa, o);
+                 break :file &g.files.items[g.files.items.len - 1];
+             };
+diff --git a/zig/src/families/flashnext/cuda_ple_gather.zig b/zig/src/families/flashnext/cuda_ple_gather.zig
+index e59f8c51..dec08d8f 100644
+--- a/zig/src/families/flashnext/cuda_ple_gather.zig
++++ b/zig/src/families/flashnext/cuda_ple_gather.zig
+@@ -34,11 +34,27 @@ pub fn run(g: anytype, ids: []const i64, out: []u16) !void {
+             for (self.heads[lo..hi]) |index| try self.reader.fill(self.ids, self.out, index, index + 1);
+         }
+     };
+-    const is_pread = comptime @hasField(@TypeOf(g.*), "read_mode");
+-    const want_parts = if (is_pread and g.read_mode == .pread) @max(count / 4, @min(@as(usize, 32), count)) else count / 4;
++    const is_pread_field = comptime @hasField(@TypeOf(g.*), "read_mode");
++    const use_pread = is_pread_field and g.read_mode == .pread;
++    if (use_pread and count <= 512) {
++        // For small decode batches, POSIX_FADV_WILLNEED kicks off parallel NVMe submission before pread waits.
++        if (comptime @hasField(@TypeOf(g.*), "readers")) {
++            for (heads[0..count]) |index| {
++                const loc = g.hash.locate(ids[index]) catch continue;
++                g.readers[loc.shard].hint(loc.local);
++            }
++        }
++    }
++    const want_parts = if (use_pread) (if (count <= 512) @min(@as(usize, 32), count) else @min(@as(usize, 64), count)) else count / 4;
+     const parts = if (g.pool == null) 1 else @max(1, @min(pool.max_parts, want_parts));
+     const split: Split = .{ .reader = g, .ids = ids, .out = out, .heads = heads[0..count], .per = (count + parts - 1) / parts };
+-    if (g.pool) |p| try p.run(parts, .{ .ctx = &split, .run = Split.part }) else try Split.part(&split, 0);
++    if (g.pool) |p| {
++        if (use_pread) {
++            try p.runEager(parts, .{ .ctx = &split, .run = Split.part });
++        } else {
++            try p.run(parts, .{ .ctx = &split, .run = Split.part });
++        }
++    } else try Split.part(&split, 0);
+     const width = g.hash.dh;
+     var first: usize = 0;
+     for (order, 0..) |index, i| {
+diff --git a/zig/src/families/flashnext/cuda_ple_gather_lanes.zig b/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
+index cb02cbc4..a36e880c 100644
+--- a/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
++++ b/zig/src/families/flashnext/cuda_ple_gather_lanes.zig
+@@ -40,7 +40,7 @@ pub fn earlyOn(g: *batch_state.Gather, on: bool) bool {
+         parts[k] = .{ .history = l.seq.history[0..], .tokens = g.ids[at..][0..l.rows], .out = g.emb[at * dims ..][0 .. l.rows * dims], .xs = g.xs[at * (dims / 32) ..][0 .. l.rows * (dims / 32)] };
+         at += l.rows;
+     }
+-    rowsMany(g.ngram, parts[0..g.lanes.len]) catch |err| {
++    rowsManyOptXs(g.ngram, parts[0..g.lanes.len], g.skip_xs) catch |err| {
+         g.failed = err;
+     };
+     return true;
+@@ -48,6 +48,10 @@ pub fn earlyOn(g: *batch_state.Gather, on: bool) bool {
+ 
+ /// `Ngram.rows` over several streams' rows in one pool call; each stream's rows follow the one before it.
+ pub fn rowsMany(g: *const ple.Ngram, parts: []const Part) !void {
++    return rowsManyOptXs(g, parts, false);
++}
++
++pub fn rowsManyOptXs(g: *const ple.Ngram, parts: []const Part, skip_xs: bool) !void {
+     const heads = g.hash.heads;
+     const w = g.width();
+     if (parts.len == 0 or parts.len > max_lanes) return error.UnexpectedTensor;
+@@ -84,16 +88,18 @@ pub fn rowsMany(g: *const ple.Ngram, parts: []const Part) !void {
+         const split: ple.Ngram.Split = .{ .g = g, .ids = ids, .out = out, .per = (items + n_threads - 1) / n_threads };
+         try g.pool.?.run(n_threads, .{ .ctx = &split, .run = ple.Ngram.Split.part });
+     }
+-    for (parts) |q| {
+-        for (0..q.tokens.len) |t| {
+-            const row = q.out[t * w ..][0..w];
+-            if (g.format == .mlx and g.scale != 1) {
+-                for (row) |*v| {
+-                    const f: f32 = @bitCast(@as(u32, v.*) << 16);
+-                    v.* = ple.toBf16(f * g.scale);
++    if ((g.format == .mlx and g.scale != 1) or !skip_xs) {
++        for (parts) |q| {
++            for (0..q.tokens.len) |t| {
++                const row = q.out[t * w ..][0..w];
++                if (g.format == .mlx and g.scale != 1) {
++                    for (row) |*v| {
++                        const f: f32 = @bitCast(@as(u32, v.*) << 16);
++                        v.* = ple.toBf16(f * g.scale);
++                    }
+                 }
++                if (!skip_xs) ple.sumGroups(row, q.xs[t * (w / 32) ..][0 .. w / 32]);
+             }
+-            ple.sumGroups(row, q.xs[t * (w / 32) ..][0 .. w / 32]);
+         }
+     }
+     for (parts, 0..) |q, k| @memcpy(q.history, hists[k][0..q.history.len]);
+diff --git a/zig/src/families/flashnext/cuda_prompt_windows.zig b/zig/src/families/flashnext/cuda_prompt_windows.zig
+index c5d034ea..f0aec5f6 100644
+--- a/zig/src/families/flashnext/cuda_prompt_windows.zig
++++ b/zig/src/families/flashnext/cuda_prompt_windows.zig
+@@ -14,8 +14,13 @@ pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *S
+     if (!window_graph.enabled() or hooks.logits != .all or hooks.host_logits or hooks.moe_add != null) return false;
+     if (ids.len > @import("cuda_mtp.zig").max_rows or ids.len > p.s.cap or e.collective != null or seq.media != null or p.m.pocket != null) return false;
+     const key = window_graph.Key.init(seq, seq.fed, ids.len, p.s, p.seq.scores, @intFromPtr(p.m.layers.ptr), hooks);
+-    try window_graph.stageWindow(p, ids, seq.fed);
+-    try e.graphs.window.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
++    try window_graph.stagePrefix(p, ids, seq.fed);
++    var ple_fenced = false;
++    errdefer if (!ple_fenced) p.s.uploaded() catch {};
++    try e.graphs.window_pre.run(e.gpa, e.stream.*, key, window_graph.ChunkPre(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
++    try window_graph.stagePle(p, ids);
++    ple_fenced = true;
++    try e.graphs.window.run(e.gpa, e.stream.*, key, window_graph.ChunkPost(batch.Pass(Tri)){ .p = p, .ids = ids, .pos0 = seq.fed });
+     seq.fed += ids.len;
+     return true;
+ }
+@@ -78,8 +83,13 @@ pub fn windowsWithTaps(e: *Engine, comptime Tri: type, tri: Tri, wins: []const W
+         // on one GPU: staged, then the pass as a graph keyed by every lane's buffers
+         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
+         const key = window_graph.SharedKey.initWithTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, taps);
+-        try window_graph.stageWindow(&p, ids, 0);
+-        try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
++        try window_graph.stagePrefix(&p, ids, 0);
++        var ple_fenced = false;
++        errdefer if (!ple_fenced) p.s.uploaded() catch {};
++        try e.graphs.shared_pre.run(e.gpa, e.stream.*, key, window_graph.ChunkPre(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
++        try window_graph.stagePle(&p, ids);
++        ple_fenced = true;
++        try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.ChunkPost(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
+     } else try p.chunk(ids, 0, null);
+     try e.complete();
+     // each stream's last row in its host scores only when asked: the drafted windows' draws read `out`
+diff --git a/zig/src/families/flashnext/cuda_window_graph.zig b/zig/src/families/flashnext/cuda_window_graph.zig
+index 15ed2cb8..ffc235c6 100644
+--- a/zig/src/families/flashnext/cuda_window_graph.zig
++++ b/zig/src/families/flashnext/cuda_window_graph.zig
+@@ -319,16 +319,20 @@ pub fn Cache(comptime K: type) type {
+ 
+ /// The engine's graph caches, one per kind of pass.
+ pub const Graphs = struct {
++    window_pre: Cache(Key) = .{},
+     window: Cache(Key) = .{},
+     head: Cache(HeadKey) = .{},
+     rollback: Cache(RollbackKey) = .{},
++    shared_pre: Cache(SharedKey) = .{},
+     shared: Cache(SharedKey) = .{},
+     head_many: Cache(HeadManyKey) = .{},
+ 
+     pub fn clear(g: *Graphs, gpa: std.mem.Allocator) void {
++        g.window_pre.clear(gpa);
+         g.window.clear(gpa);
+         g.head.clear(gpa);
+         g.rollback.clear(gpa);
++        g.shared_pre.clear(gpa);
+         g.shared.clear(gpa);
+         g.head_many.clear(gpa);
+     }
+@@ -369,8 +373,8 @@ fn refresh(stream: cuda.Stream, pass: anytype, exec: *cuda.graph.Exec) !void {
+     exec.* = fresh;
+ }
+ 
+-/// A window's uploads ahead of its pass: ids and positions, then its n-gram rows gathered and queued behind one fence.
+-pub fn stageWindow(p: anytype, ids: []const u32, pos0: usize) !void {
++/// A window's prefix uploads ahead of Graph_L0: ids, positions, and lane tables only (zero PLE wait).
++pub fn stagePrefix(p: anytype, ids: []const u32, pos0: usize) !void {
+     const s = p.s;
+     const n = ids.len;
+     if (n == 0 or n > s.cap) return error.UnexpectedTensor;
+@@ -380,15 +384,35 @@ pub fn stageWindow(p: anytype, ids: []const u32, pos0: usize) !void {
+     p.prepared = true;
+     defer p.prepared = was;
+     try p.stage(ids);
++    p.staged = true;
++}
++
++/// Gather and upload PLE rows while Graph_L0 executes on GPU, then record the slot upload fence.
++pub fn stagePle(p: anytype, ids: []const u32) !void {
++    const s = p.s;
++    const n = ids.len;
+     const emb = s.hostEmb(n);
+     const xs = s.hostXs(n);
+-    var gather: parts.Gather = .{ .ngram = p.m.ngram, .history = p.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = p.io, .lanes = p.lanes };
++    const M = switch (@typeInfo(@TypeOf(p.m))) {
++        .pointer => |ptr| ptr.child,
++        else => @TypeOf(p.m),
++    };
++    const need_xs = if (@hasField(M, "layers"))
++        p.m.layers.len <= wt.ple_layer or p.m.layers[wt.ple_layer].key.native == null or p.m.layers[wt.ple_layer].val.native == null
++    else
++        true;
++    var gather: parts.Gather = .{ .ngram = p.m.ngram, .history = p.seq.history[0..], .ids = ids, .emb = emb, .xs = xs, .io = p.io, .lanes = p.lanes, .skip_xs = !need_xs };
+     gather.main();
+     if (gather.failed) |err| return err;
+     try p.upload(s.ple_emb, std.mem.sliceAsBytes(emb));
+-    try p.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
++    if (need_xs) try p.upload(s.ple_xs, std.mem.sliceAsBytes(xs));
+     try s.uploaded();
+-    p.staged = true;
++}
++
++/// A window's uploads ahead of its pass: ids and positions, then its n-gram rows gathered and queued behind one fence.
++pub fn stageWindow(p: anytype, ids: []const u32, pos0: usize) !void {
++    try stagePrefix(p, ids, pos0);
++    try stagePle(p, ids);
+ }
+ 
+ /// A pass over a window whose uploads stageWindow queued: Pass.chunk launches its kernels alone.
+@@ -407,6 +431,36 @@ pub fn Chunk(comptime P: type) type {
+     };
+ }
+ 
++/// Split decode graph part 1: tail.first + embed + Layer 0 (overlaps host PLE pread on CPU).
++pub fn ChunkPre(comptime P: type) type {
++    return struct {
++        p: *P,
++        ids: []const u32,
++        pos0: usize,
++
++        pub fn run(r: @This()) !void {
++            const tail = r.p.hooks.tail;
++            if (tail) |t| try t.first(r.p.stream);
++            try r.p.chunkPrePle(r.ids, r.pos0);
++        }
++    };
++}
++
++/// Split decode graph part 2: PLE + Layer 1..N + head + tail.last.
++pub fn ChunkPost(comptime P: type) type {
++    return struct {
++        p: *P,
++        ids: []const u32,
++        pos0: usize,
++
++        pub fn run(r: @This()) !void {
++            try r.p.chunkPostPle(r.ids, r.pos0, null);
++            const tail = r.p.hooks.tail;
++            if (tail) |t| try t.last(r.p.stream, r.p.s.ple_nrow);
++        }
++    };
++}
++
+ test {
+     _ = @import("cuda_window_graph_test.zig");
+ }
+diff --git a/zig/src/families/flashnext/host_pool.zig b/zig/src/families/flashnext/host_pool.zig
+index 61afb011..665e1b0a 100644
+--- a/zig/src/families/flashnext/host_pool.zig
++++ b/zig/src/families/flashnext/host_pool.zig
+@@ -46,7 +46,12 @@ pub const Pool = struct {
+ 
+     /// Runs parts 0..parts-1 of `task` and returns when all are done: the first failed part's error, in part order.
+     pub fn run(p: *Pool, parts: usize, task: Task) !void {
+-        return p.runWith(parts, task, Spawn{});
++        return p.runWith(parts, task, Spawn{}, false);
++    }
++
++    /// Like `run`, waking all `parts - 1` workers up front for blocking I/O (avoids serial domino wakeups on pread).
++    pub fn runEager(p: *Pool, parts: usize, task: Task) !void {
++        return p.runWith(parts, task, Spawn{}, true);
+     }
+ 
+     const Spawn = struct {
+@@ -55,7 +60,7 @@ pub const Pool = struct {
+         }
+     };
+ 
+-    fn runWith(p: *Pool, parts: usize, task: Task, spawner: anytype) !void {
++    fn runWith(p: *Pool, parts: usize, task: Task, spawner: anytype, eager: bool) !void {
+         if (parts == 0) return;
+         if (parts > max_parts) return error.TooManyParts;
+         _ = p.calls.fetchAdd(1, .monotonic);
+@@ -69,9 +74,15 @@ pub const Pool = struct {
+         p.task = task;
+         @memset(p.failed[0..parts], null);
+         p.done.store(0, .monotonic);
+-        p.waking.store(0, .monotonic);
++        p.waking.store(if (eager) @as(u32, @intCast(parts - 1)) else 0, .monotonic);
+         const gen = (p.state.load(.monotonic) >> 32) +% 1;
+         p.state.store(gen << 32 | @as(u64, parts) << 16, .release);
++        if (eager) {
++            for (0..parts - 1) |w| {
++                _ = p.go[w].fetchAdd(1, .release);
++                p.io.futexWake(u32, &p.go[w].raw, 1);
++            }
++        }
+         p.drain();
+         while (true) {
+             const done = p.done.load(.acquire);
+@@ -186,14 +197,14 @@ test "PLE pool: partial spawn failure leaves an idle owner reusable and destroya
+     var job: Job = .{};
+     const task: Task = .{ .ctx = &job, .run = Job.run };
+     var fail: Fail = .{ .most = 1 };
+-    try t.expectError(error.PlantedThreadFailure, p.runWith(4, task, &fail));
++    try t.expectError(error.PlantedThreadFailure, p.runWith(4, task, &fail, false));
+     try t.expectEqual(@as(usize, 1), p.spawned);
+     try t.expectEqual(@as(usize, 2), fail.calls);
+     try t.expectEqual(@as(u32, 0), job.hits.load(.acquire));
+     try p.run(2, task);
+     try t.expectEqual(@as(u32, 2), job.hits.load(.acquire));
+     fail.most = 3;
+-    try t.expectError(error.PlantedThreadFailure, p.runWith(8, task, &fail));
++    try t.expectError(error.PlantedThreadFailure, p.runWith(8, task, &fail, false));
+     try t.expectEqual(@as(usize, 3), p.spawned);
+     try t.expectEqual(@as(u32, 2), job.hits.load(.acquire));
+     try p.run(4, task);
+@@ -308,3 +319,21 @@ test "PLE pool: empty oversized and allocation-failed calls leave no worker owne
+     try t.expectEqual(@as(usize, 0), p.spawned);
+     try t.expectEqual(@as(u64, 0), p.state.load(.acquire));
+ }
++
++test "host_pool runEager: wakes all workers upfront and executes every part once" {
++    const Job = struct {
++        hits: [max_parts]std.atomic.Value(u32) = @splat(.init(0)),
++        fn run(ctx: *const anyopaque, part: usize) anyerror!void {
++            const j: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
++            _ = j.hits[part].fetchAdd(1, .monotonic);
++        }
++    };
++    const p = try Pool.create(std.testing.allocator, std.testing.io);
++    defer p.destroy();
++    var job: Job = .{};
++    const task: Task = .{ .ctx = &job, .run = Job.run };
++    try p.runEager(32, task);
++    for (0..32) |i| try std.testing.expectEqual(@as(u32, 1), job.hits[i].load(.monotonic));
++    try p.runEager(1, task);
++    try std.testing.expectEqual(@as(u32, 2), job.hits[0].load(.monotonic));
++}

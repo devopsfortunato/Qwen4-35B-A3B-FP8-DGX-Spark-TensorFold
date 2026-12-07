@@ -1,0 +1,331 @@
+diff --git a/zig/kernels/cuda/flashnext_mtp.cu b/zig/kernels/cuda/flashnext_mtp.cu
+index 010e1b45..b18ed3c3 100644
+--- a/zig/kernels/cuda/flashnext_mtp.cu
++++ b/zig/kernels/cuda/flashnext_mtp.cu
+@@ -224,3 +224,33 @@ extern "C" __global__ void __launch_bounds__(1024) fn_row_topk(const __nv_bfloat
+     __syncthreads();
+     if (t == 0 && row_bad) oc[0] = -1;
+ }
++
++// Apply per-row xgrammar bitmasks in place on bf16 score rows [rows, ld]:
++// sets any column col < V whose bit is 0 (or col/32 >= words) to bf16 -inf (0xFF80),
++// matching mtp.maskRow bit-for-bit. One thread per 32-column mask word.
++extern "C" __global__ void __launch_bounds__(256) fn_row_mask(
++        unsigned short* __restrict__ L, int V, long long ld,
++        const unsigned int* __restrict__ masks, int words) {
++    const int r = blockIdx.x;
++    const int wi = blockIdx.y * blockDim.x + threadIdx.x;
++    const int col0 = wi << 5;
++    if (col0 >= V) return;
++    const unsigned int m = (wi < words) ? masks[static_cast<long long>(r) * words + wi] : 0u;
++    if (m == 0xffffffffu) return;
++    unsigned short* row = L + static_cast<long long>(r) * ld + col0;
++    if (m == 0u && col0 + 32 <= V && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u)) {
++        const uint4 neg_inf = make_uint4(0xFF80FF80u, 0xFF80FF80u, 0xFF80FF80u, 0xFF80FF80u);
++        uint4* dst = reinterpret_cast<uint4*>(row);
++        dst[0] = neg_inf;
++        dst[1] = neg_inf;
++        dst[2] = neg_inf;
++        dst[3] = neg_inf;
++        return;
++    }
++    const int end = (col0 + 32 <= V) ? 32 : (V - col0);
++#pragma unroll
++    for (int b = 0; b < 32; ++b) {
++        if (b >= end) break;
++        if (((m >> b) & 1u) == 0u) row[b] = 0xFF80u;
++    }
++}
+diff --git a/zig/src/families/flashnext/cuda_draw_batch.zig b/zig/src/families/flashnext/cuda_draw_batch.zig
+index 33bc6b26..34c854d4 100644
+--- a/zig/src/families/flashnext/cuda_draw_batch.zig
++++ b/zig/src/families/flashnext/cuda_draw_batch.zig
+@@ -10,6 +10,12 @@ pub const rows_max = mtp.round_rows;
+ pub const vals_at = rows_max * 16;
+ pub const cols_at = vals_at + rows_max * draw.topk_max * 2;
+ pub const bytes = cols_at + rows_max * draw.topk_max * 4;
++pub const mask_words_max = (vocab + 31) / 32;
++pub const mask_bytes = rows_max * mask_words_max * 4;
++
++pub fn canMaskGpu(n: usize, masks: []const u32) bool {
++    return masks.len > 0 and n > 0 and n <= rows_max and masks.len % n == 0 and (masks.len / n) > 0 and (masks.len / n) <= mask_words_max;
++}
+ 
+ pub fn setting(raw: ?[]const u8) !bool {
+     return environment.value(bool, "TF_FLASHNEXT_BATCH_DRAWS", raw, true);
+@@ -21,6 +27,7 @@ pub fn enabled() !bool {
+ pub const Batch = struct {
+     device: cuda.DeviceBuffer,
+     scores: cuda.DeviceBuffer,
++    mask_dev: ?cuda.DeviceBuffer = null,
+     host: []align(8) u8,
+     on: bool,
+     pub fn init(a: std.mem.Allocator, driver: *cuda.Driver, on: bool, columns: usize) !Batch {
+@@ -28,9 +35,12 @@ pub const Batch = struct {
+         errdefer b.free();
+         var scores = try cuda.DeviceBuffer.alloc(driver, @import("cuda_draft_draw.zig").scoreBytes(columns));
+         errdefer scores.free();
+-        return .{ .scores = scores, .device = b, .host = std.mem.sliceAsBytes(try a.alloc(u64, bytes / 8)), .on = on };
++        var mask_dev = try cuda.DeviceBuffer.alloc(driver, mask_bytes);
++        errdefer mask_dev.free();
++        return .{ .scores = scores, .device = b, .mask_dev = mask_dev, .host = std.mem.sliceAsBytes(try a.alloc(u64, bytes / 8)), .on = on };
+     }
+     pub fn deinit(b: *Batch, a: std.mem.Allocator) void {
++        if (b.mask_dev) |*m| m.free();
+         b.scores.free();
+         b.device.free();
+         a.free(std.mem.bytesAsSlice(u64, b.host));
+@@ -54,18 +64,31 @@ pub fn matching(sm: ?mtp.Sampling, masks: []const u32, k: usize) bool {
+ pub fn drawsMany(h: anytype, st: cuda.Stream, a: std.mem.Allocator, scores: u64, ds: []const *mtp.Draft, sms: []const ?mtp.Sampling, masks: []const []const u32, outs: []const []u32) !void {
+     if (ds.len != sms.len or ds.len != masks.len or ds.len != outs.len) return error.ProposalScoreShape;
+     const b = h.draw_batch;
++    const gpu_mask_ready = (comptime @hasField(@TypeOf(h.*), "mask_fn")) and h.mask_fn != null and b.mask_dev != null;
+     var rows: usize = 0;
+     var k: usize = 0;
+     var greedy = false;
+     for (ds, sms, masks) |d, sm, mask| {
+         rows += d.rows;
+-        if (mask.len != 0) continue;
++        if (mask.len != 0 and (!gpu_mask_ready or !canMaskGpu(d.rows, mask))) continue;
+         if (!mtp.isSampled(sm)) greedy = true else if (k == 0 and draw.usable(sm.?)) k = sm.?.top_k;
+     }
+     if (rows > rows_max) return error.ProposalScoreShape;
+     // a lone stream has nothing to share: its own draw skips the group's whole-buffer download
+     const group = b.on and ds.len > 1;
+     if (group and (greedy or k != 0)) {
++        if (gpu_mask_ready) {
++            const mdev = b.mask_dev.?;
++            var mrow: usize = 0;
++            for (ds, sms, masks) |d, sm, mask| {
++                defer mrow += d.rows;
++                if (mask.len != 0 and canMaskGpu(d.rows, mask) and matching(sm, &.{}, k)) {
++                    const off = mrow * mask_words_max * 4;
++                    try mdev.uploadAsync(off, std.mem.sliceAsBytes(mask), st.handle);
++                    try h.mask(st, scores + mrow * vocab * 2, vocab, vocab, d.rows, mdev.ptr + off, mask.len / d.rows);
++                }
++            }
++        }
+         if (greedy) try h.best(st, scores, vocab, vocab, rows, b.device.ptr);
+         if (k != 0) try h.topk(st, scores, vocab, vocab, rows, k, b.device.ptr + vals_at, b.device.ptr + cols_at);
+         try st.synchronize();
+@@ -74,14 +97,16 @@ pub fn drawsMany(h: anytype, st: cuda.Stream, a: std.mem.Allocator, scores: u64,
+     var row0: usize = 0;
+     for (ds, sms, masks, outs) |d, sm, mask, out| {
+         defer row0 += d.rows;
+-        if (!group or !matching(sm, mask, k)) {
++        const mask_ok = mask.len == 0 or (gpu_mask_ready and canMaskGpu(d.rows, mask));
++        if (!group or !mask_ok or !matching(sm, &.{}, k)) {
+             try draw.draws(h, st, a, d, sm, mask, out);
+             continue;
+         }
+         var pending: [mtp.max_rows]u32 = undefined;
+         if (mtp.isSampled(sm)) {
+-            for (pending[0..d.rows], 0..) |*tok, r| tok.* = draw.drawTopk(a, b.vals(row0 + r, k), b.cols(row0 + r, k), null, d.fed0 + 1 + r, sm.?) catch |err| {
+-                if (err == error.ProposalNonfinite) try draw.badCandidates(h, st, d, r);
++            const is_masked = mask.len != 0;
++            for (pending[0..d.rows], 0..) |*tok, r| tok.* = draw.drawTopkMasked(a, b.vals(row0 + r, k), b.cols(row0 + r, k), null, d.fed0 + 1 + r, sm.?, is_masked) catch |err| {
++                if (err == error.ProposalNonfinite) try draw.badCandidatesMasked(h, st, d, r, is_masked);
+                 return err;
+             };
+         } else {
+diff --git a/zig/src/families/flashnext/cuda_mtp.zig b/zig/src/families/flashnext/cuda_mtp.zig
+index d7572e57..f3d255d4 100644
+--- a/zig/src/families/flashnext/cuda_mtp.zig
++++ b/zig/src/families/flashnext/cuda_mtp.zig
+@@ -262,6 +262,7 @@ pub const Scorer = struct {
+     split: ?cuda.DeviceBuffer,
+     draw_batch: @import("cuda_draw_batch.zig").Batch,
+     topk_fn: cuda.Function,
++    mask_fn: ?cuda.Function = null,
+ 
+     pub fn init(gpa: std.mem.Allocator, driver: *cuda.Driver) !Scorer {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -276,8 +277,9 @@ pub const Scorer = struct {
+         var split_buf = try cuda.DeviceBuffer.fromHost(driver, zeros);
+         errdefer split_buf.free();
+         const topk_fn = try mod.function("fn_row_topk");
++        const mask_fn = try mod.function("fn_row_mask");
+         const draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, vocab);
+-        return .{ .gpa = gpa, .module = mod, .best_fn = best_fn, .split_fns = split_fns, .split = split_buf, .draw_batch = draw_batch, .topk_fn = topk_fn };
++        return .{ .gpa = gpa, .module = mod, .best_fn = best_fn, .split_fns = split_fns, .split = split_buf, .draw_batch = draw_batch, .topk_fn = topk_fn, .mask_fn = mask_fn };
+     }
+ 
+     pub fn deinit(s: *Scorer) void {
+@@ -297,6 +299,18 @@ pub const Scorer = struct {
+         try cuda.launch.launch(s.topk_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
+     }
+ 
++    pub fn mask(s: *const Scorer, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, masks_dev: u64, words: usize) !void {
++        const f = s.mask_fn orelse return error.BuiltWithoutKernels;
++        var a: cuda.Args = .{};
++        a.add(scores);
++        a.add(cint(v));
++        a.add(@as(c_longlong, @intCast(ld)));
++        a.add(masks_dev);
++        a.add(cint(words));
++        const word_blocks = (((v + 31) / 32) + 255) / 256;
++        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(word_blocks) }, .block = .{ .x = 256 } }, stream, &a);
++    }
++
+     pub fn best(s: *const Scorer, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, out: u64) !void {
+         if (s.split) |b| if (rows > 0 and rows <= round_rows) {
+             const part = b.ptr;
+@@ -350,6 +364,7 @@ pub const Head = struct {
+     split: ?cuda.DeviceBuffer,
+     draw_batch: @import("cuda_draw_batch.zig").Batch,
+     topk_fn: cuda.Function, // fn_row_topk: a row's top_k candidates as drawRow ranks them (cuda_mtp_draw.zig)
++    mask_fn: ?cuda.Function = null,
+ 
+     pub fn init(
+         gpa: std.mem.Allocator,
+@@ -418,6 +433,7 @@ pub const Head = struct {
+         h.split = try cuda.DeviceBuffer.fromHost(driver, zeros);
+         errdefer h.split.?.free();
+         h.topk_fn = try h.module.function("fn_row_topk");
++        h.mask_fn = try h.module.function("fn_row_mask");
+         h.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, h.ids.len);
+         return h;
+     }
+@@ -490,6 +506,19 @@ pub const Head = struct {
+         try cuda.launch.launch(h.topk_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &a);
+     }
+ 
++    /// Apply xgrammar bitmasks in place on device score rows [rows, ld] (fn_row_mask).
++    pub fn mask(h: *const Head, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, masks_dev: u64, words: usize) !void {
++        const f = h.mask_fn orelse return error.BuiltWithoutKernels;
++        var a: cuda.Args = .{};
++        a.add(scores);
++        a.add(cint(v));
++        a.add(@as(c_longlong, @intCast(ld)));
++        a.add(masks_dev);
++        a.add(cint(words));
++        const word_blocks = (((v + 31) / 32) + 255) / 256;
++        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(word_blocks) }, .block = .{ .x = 256 } }, stream, &a);
++    }
++
+     /// fn_row_best over `rows` rows of `v` scores `ld` apart into [rows, 4] fp32 at `out`; split up to round_rows rows.
+     pub fn best(h: *const Head, stream: cuda.Stream, scores: u64, v: usize, ld: usize, rows: usize, out: u64) !void {
+         if (h.split) |b| if (rows > 0 and rows <= round_rows) return h.bestSplit(stream, b.ptr, scores, v, ld, rows, out);
+diff --git a/zig/src/families/flashnext/cuda_mtp_draw.zig b/zig/src/families/flashnext/cuda_mtp_draw.zig
+index f366a85c..63fe6111 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draw.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draw.zig
+@@ -29,6 +29,12 @@ pub fn usable(s: Sampling) bool {
+ 
+ /// drawRow over a row's candidates (its top_k bf16 values and their columns, any order): choose draws from these alone.
+ pub fn drawTopk(gpa: std.mem.Allocator, vals: []const u16, cols: []const i32, ids: ?[]const u32, position: u64, s: Sampling) !u32 {
++    return drawTopkMasked(gpa, vals, cols, ids, position, s, false);
++}
++
++/// Like drawTopk; when `masked` is true (fn_row_mask set disallowed tokens to bf16 -inf), -inf candidates are allowed
++/// while NaN, +inf and fn_row_topk's negative-column nonfinite sentinel still fail with ProposalNonfinite.
++pub fn drawTopkMasked(gpa: std.mem.Allocator, vals: []const u16, cols: []const i32, ids: ?[]const u32, position: u64, s: Sampling, masked: bool) !u32 {
+     if (vals.len == 0 or vals.len > topk_max or vals.len != cols.len) return error.ProposalScoreShape;
+     const logical: u32 = if (ids) |m| @intCast(m.len) else vocab;
+     const view: Scores = .{ .vocab = vocab, .logical = logical, .stride = logical, .ids = ids };
+@@ -36,7 +42,10 @@ pub fn drawTopk(gpa: std.mem.Allocator, vals: []const u16, cols: []const i32, id
+     var keys: [topk_max]u64 = undefined;
+     for (vals, cols, 0..) |b, c, i| {
+         v[i] = mtp.promote(b);
+-        if (!std.math.isFinite(v[i]) or c < 0 or c >= logical) return error.ProposalNonfinite;
++        if (c < 0 or c >= logical) return error.ProposalNonfinite;
++        if (masked) {
++            if (std.math.isNan(v[i]) or v[i] == std.math.inf(f64)) return error.ProposalNonfinite;
++        } else if (!std.math.isFinite(v[i])) return error.ProposalNonfinite;
+         keys[i] = try view.global(@intCast(c));
+     }
+     return @intCast(try lanes.sampling.choose(gpa, v[0..vals.len], keys[0..vals.len], position, s));
+@@ -121,20 +130,28 @@ pub fn draws(h: anytype, st: cuda.Stream, gpa: std.mem.Allocator, d: *mtp.Draft,
+     var pending: [max_rows]u32 = undefined;
+     const queued = d.best_queued; // TF_FLASHNEXT_GRAPH_TAIL: the verify's graph queued this best already
+     d.best_queued = false;
+-    if (bestFirst(sm, masks) and !queued) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
+-    if (!mtp.isSampled(sm) and masks.len == 0) {
++    const draw_batch = @import("cuda_draw_batch.zig");
++    const gpu_mask_ready = (comptime @hasField(@TypeOf(h.*), "mask_fn")) and h.mask_fn != null and h.draw_batch.mask_dev != null;
++    const gpu_masked = masks.len > 0 and gpu_mask_ready and draw_batch.canMaskGpu(n, masks) and (!mtp.isSampled(sm) or (sm != null and usable(sm.?)));
++    if (gpu_masked) {
++        const mdev = h.draw_batch.mask_dev.?;
++        try mdev.uploadAsync(0, std.mem.sliceAsBytes(masks), st.handle);
++        try h.mask(st, d.logits.ptr, vocab, vocab, n, mdev.ptr, masks.len / n);
++    }
++    if ((bestFirst(sm, masks) and !queued) or (gpu_masked and !mtp.isSampled(sm))) try h.best(st, d.logits.ptr, vocab, vocab, n, d.best.ptr);
++    if (!mtp.isSampled(sm) and (masks.len == 0 or gpu_masked)) {
+         try st.synchronize();
+         try checkBest(st, d, null);
+         for (pending[0..n], 0..) |*t, r| t.* = try full.pickBest(d.best_host[r * 4 ..][0..4].*);
+         @memcpy(out[0..n], pending[0..n]);
+         return;
+     }
+-    if (masks.len == 0) if (sm) |s| if (usable(s)) {
++    if (masks.len == 0 or gpu_masked) if (sm) |s| if (usable(s)) {
+         const k: usize = s.top_k;
+         const c = try candidates(h, st, d, d.logits.ptr, vocab, vocab, n, k);
+-        for (pending[0..n], 0..) |*t, r| t.* = drawTopk(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], null, d.fed0 + 1 + r, s) catch |err| {
++        for (pending[0..n], 0..) |*t, r| t.* = drawTopkMasked(gpa, c.vals[r * k ..][0..k], c.cols[r * k ..][0..k], null, d.fed0 + 1 + r, s, gpu_masked) catch |err| {
+             if (err == error.ProposalNonfinite) {
+-                try badCandidates(h, st, d, r);
++                try badCandidatesMasked(h, st, d, r, gpu_masked);
+             }
+             return err;
+         };
+@@ -176,9 +193,13 @@ fn download(st: cuda.Stream, dst: []u8, src: u64) !void {
+ 
+ /// Diagnostic reductions are only queued after a top-k sentinel refuses a verify row.
+ pub fn badCandidates(h: anytype, st: cuda.Stream, d: *mtp.Draft, row: usize) !void {
++    return badCandidatesMasked(h, st, d, row, false);
++}
++
++pub fn badCandidatesMasked(h: anytype, st: cuda.Stream, d: *mtp.Draft, row: usize, masked: bool) !void {
+     try h.best(st, d.logits.ptr, vocab, vocab, d.rows, d.best.ptr);
+     try download(st, std.mem.sliceAsBytes(d.best_host[0 .. 4 * d.rows]), d.best.ptr);
+-    badVerify(d, row, d.best_host[row * 4 ..][0..4].*, null, false);
++    badVerify(d, row, d.best_host[row * 4 ..][0..4].*, null, masked);
+ }
+ 
+ /// Device-free draft draw over the same reduced best and full top-k set as the per-stream path.
+@@ -191,3 +212,44 @@ pub fn pickFrom(h: *const mtp.Head, a: std.mem.Allocator, best: [4]f32, vals: []
+         return .{ .token = sampled, .prob = @exp(@as(f64, mtp.promote(v)) - @as(f64, best[1])) };
+     return .{ .token = sampled, .prob = 0 };
+ }
++
++test "drawTopkMasked: allows masked -inf trailing candidates matching drawRow and rejects NaN/+inf/sentinel" {
++    const a = std.testing.allocator;
++    const neg_inf: u16 = 0xFF80;
++    const pos_inf: u16 = 0x7F80;
++    const nan_bf16: u16 = 0x7FC0;
++    const one: u16 = 0x3F80;
++    const two: u16 = 0x4000;
++    const half: u16 = 0x3F00;
++    // Full row of 32 tokens where only 3 are allowed (unmasked) and 29 are masked to -inf.
++    var row: [32]u16 = @splat(neg_inf);
++    row[5] = one;
++    row[11] = two;
++    row[23] = half;
++    const ids = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
++    // Top-8 candidates as fn_row_topk produces them: 3 finite + 5 masked -inf.
++    const vals = [_]u16{ two, one, half, neg_inf, neg_inf, neg_inf, neg_inf, neg_inf };
++    const cols = [_]i32{ 11, 5, 23, 0, 1, 2, 3, 4 };
++    for ([_]Sampling{
++        .{ .seed = 42, .temperature = 0.6, .top_k = 8, .top_p = 0.95, .min_p = 0.0 },
++        .{ .seed = 99, .temperature = 0.7, .top_k = 8, .top_p = 1.0, .min_p = 0.05 },
++        .{ .seed = 7, .temperature = 1.0, .top_k = 8, .top_p = 1.0, .min_p = 0.0 },
++    }) |sm| {
++        for (0..8) |pos| {
++            const want = try mtp.drawRow(a, &row, &ids, pos, sm);
++            const got = try drawTopkMasked(a, &vals, &cols, &ids, pos, sm, true);
++            try std.testing.expectEqual(want, got);
++            // Unmasked mode must still refuse -inf.
++            try std.testing.expectError(error.ProposalNonfinite, drawTopkMasked(a, &vals, &cols, &ids, pos, sm, false));
++        }
++    }
++    // Masked mode still refuses NaN, +inf, and fn_row_topk's negative-column sentinel.
++    const bad_nan = [_]u16{ nan_bf16, one };
++    const bad_pinf = [_]u16{ pos_inf, one };
++    const ok_cols = [_]i32{ 1, 5 };
++    const bad_cols = [_]i32{ -1, 5 };
++    const sm: Sampling = .{ .seed = 1, .temperature = 0.6, .top_k = 2, .top_p = 0.95, .min_p = 0.0 };
++    try std.testing.expectError(error.ProposalNonfinite, drawTopkMasked(a, &bad_nan, &ok_cols, &ids, 0, sm, true));
++    try std.testing.expectError(error.ProposalNonfinite, drawTopkMasked(a, &bad_pinf, &ok_cols, &ids, 0, sm, true));
++    try std.testing.expectError(error.ProposalNonfinite, drawTopkMasked(a, &.{ one, neg_inf }, &bad_cols, &ids, 0, sm, true));
++}
