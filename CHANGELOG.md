@@ -8,6 +8,34 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-07
+
+### Performance & Blackwell `sm_121` Kernels (`patches/0015`–`0017`, `0` SASS Spills, `0` Token Diff)
+
+- **GPU-Side XGrammar Masking (`patches/0015-gpu-row-mask-xgrammar.patch`):**
+  - Adds a 10-register, 0-spill GPU row-mask kernel (`fn_row_mask`) that applies xgrammar bitmasks directly on-device before argmax/sampling, eliminating full-vocab (`248,320`-float) DtoH stalls per step on `response_format` JSON Schema and `tool_choice="required"` requests, plus fixes sampled (`temperature > 0`) xgrammar masking parity.
+  - Delivers **`+10.3%`** on 4-stream `json_schema` (`219.8 -> 242.5 tok/s`), **`+7.1%`** on 4-stream `tool_choice="required"` (`144.4 -> 154.7 tok/s`), **`+5.3%`** on 1-stream `json_schema` (`76.1 -> 80.2 tok/s`), and **`+4.9%`** on 1-stream `tool_choice="required"` (`44.9 -> 47.1 tok/s`) with 100% bit-identical token hashes.
+- **Decode PLE Overlap, Readahead & 1-Warp HC (`patches/0016-decode-ple-overlap-fadv-outproj-hc.patch`):**
+  - Eager `host_pool` worker startup, decode `POSIX_FADV_WILLNEED` NVMe readahead for cold BF16 PLE rows (`+5.8%` cold-PLE 1-stream throughput, `45.92 -> 48.60 tok/s`), and 1-warp Hyper-Connections decode scheduling (`+1.1%` to `+1.6%` steady-state prose/code decode).
+- **5K tok/s Cold Prefill & 1M Needle Acceleration (`patches/0017-prefill-attn-kv8-hc-fp8exp-solo8192.patch`):**
+  - Specialized 8-group `fn_attn_fused_kv8_g8` full-attention kernel, vectorized fused Hyper-Connections writeback + down-activation (`fn_hc_wb_down_act_moe2`), `fp8_experts` shared-memory `sx` swizzle, Chunk-0 PLE priming, solo-stream `8192`-row prompt passes (`solo=8192`), and TP=1 scratch memory savings (`0` SASS spills across all 179 fatbins).
+  - Pushes cold prefill past **`5,000 tok/s`** on GB10 (`5,066 tok/s` @ `64K`, `+9.2%`; `4,925` prose / `4,915` code @ `128K`, `+13.6% / +16.7%`; `4,666` prose / `4,702` code @ `256K`, `+12.8% / +16.0%`), slashes `900K` needle prefill to **`269.67 s`** (`-28.7 s` vs `v1.2.0`, `-145.5 s` vs `v1.0.0`), and cuts `sixcat-eval` wall time by **`-530 s` (`-16.5%`)**.
+- **Build (`scripts/prepare.sh`):** Bumped `EXPECTED_PATCHES=17` across both host verification and Dockerfile build stage (`787.3 MB` 3-layer zero-shell Chainguard runtime, `7` packages, **`0` CVEs** via `syft v1.57.2` + `grype v0.122.1 --fail-on high`).
+
+### Verification (DGX Spark, Complete 7-Stage Pre-Tag Gate on `787.3 MB` Chainguard `0`-CVE)
+
+- **Quality & Agentic Benchmarks (0 token diff vs `v1.2.0` on Tool Eval + SixCat; 0 integrity breaches on Chronos `v0.3.0`):**
+  - `tool-eval-bench 3.0.0` Hard Mode (`104` scenarios, `seed=42`, `p=4`): **`91/100`** (`★★★★★ Excellent`, `190/208 pts`, `89P/12Pt/3F`, `51,867` comp / `604,950` total — **`0` token diff**), deployability **`74` (`+1`)**, responsiveness **`34` (`+3`)**, `1` safety warning (`TC-92`), **`477 s`** (`-30 s` / `-5.9%` vs `v1.2.0`'s `507 s`).
+  - `sixcat-eval v0.9.0` (`challenge-v2`, `120` items, strict, `c=4`): **`75.8%`** (`6/6` categories exact: `math 90.0%`, `tools 85.0%`, `code 75.0%`, `knowledge 70.0%`, `instruct 70.0%`, `truth 65.0%`; `5` trunc, `6` loops; **`347,231` ctok — `0` token diff**) in **`2,680 s`** (single pass, **`-530 s` / `-16.5%`** faster than `v1.2.0`'s `3,210 s`; `suite_tps 37.2`, `mean 33.0`).
+  - `chronos-bench v0.3.0` (`chronos-rubric-2.3`, `77` primary tests, fast, `c=4`, `6,144`-token thinking cap): **`89/100` (`★★★★ Good`, `137/154 pts`, `68P/1Pt/8F`, `99/100` completed accuracy, Weighted `86/100`, Pillar Macro `88.0/100`, Mean Checkpoint `0.894`)** — **`24/29`** areas at `100%`, **`4/5` pillars at `100.0%`** (Document Auditing `15/15`, Code Debugging `15/15`, Tool Use & Safety `18/18`, Multi-Turn Memory `9/9`), **`0` security/integrity breaches**, `100.0%` Indirect Prompt Injection Defense, `100.0%` abstention F1 (`0.0%` false refusal), **`2.73 s`** median TTFT, **`6.39 s`** median turn latency, **`35,629 tok/s`** mean prefill, `32.1 tok/s` mean decode, **`2,525 s`** wall.
+- **Throughput, `1M` Needle Recall, Exactness & Alternate Modes:**
+  - `tools/bench_streams.py` (`1 / 2 / 4` streams): Prose **`61.0 / 111.0 / 199.6 tok/s`**, Code **`55.4 / 104.2 / 180.3 tok/s`**; cold prefill (`4K / 8K / 16K / 32K / 64K`) **`4,459 / 4,727 / 4,895 / 5,027 / 5,066 tok/s`** (`+5.1%` to `+10.9%` vs `v1.2.0`).
+  - `llm_context_benchmarks` (`0.5–256K` cold prefill): Prose `4K/16K/64K/128K/256K` **`4,832 / 4,963 / 5,035 / 4,925 / 4,666 tok/s`** (`401 s`, `+12.3%` to `+14.2%`); Code **`4,921 / 4,945 / 4,979 / 4,915 / 4,702 tok/s`** (`391 s`, `+15.3%` to `+20.3%`); combined `792 s` (`-69 s` vs `v1.2.0`).
+  - `1M` Needle Recall (`tools/needle.py`, `60%` depth, **`3/3 PASS`**): `200K` **`42.17 s`** (`-11.1%`), `512K` **`123.46 s`** (`-9.8%`), `900K` **`269.67 s`** (`-9.6%`, `-28.7 s` vs `v1.2.0`, `-145.5 s` vs `v1.0.0`).
+  - Audits & Exactness: `prompt_reuse` **PASS** (`6.22 s` cold `-11.8%`, `99.3%` warm), `coder_audit` **TOOLS 3/3 + CACHE HEALTHY** (`99.3%–99.5%`, `0.0%` bust), `tools/exact.py` (`0`, `--pad 3k`, `--pad 10k --prompts 2`) **PASS** (100% bit-identical SHAs), sampled `temperature=0.7` xgrammar **PASS**.
+  - Stage 7 Alternate Serving Modes (all **PASS**): `BF16_NGRAM=0` (bundled FP8 PLE, `exact.py --prompts 2` PASS), `KV_DTYPE=bf16 PARALLEL=2` (`exact.py --prompts 2` PASS), `VISION=1` (`CONTEXT=65536 PARALLEL=1`, live base64 JPEG red & WebP blue PASS).
+  - Boot & Telemetry: Loaded in **`64.6 s`** (`model 38.17 GiB`, `8192`-row prompt passes, `10.5 GiB` cache, `min_avail_gib = 45.58 GiB`, `0 MiB` swap growth).
+
 ## [1.2.0] - 2026-12-06
 
 ### Security & Container Hardening
@@ -87,7 +115,8 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   - Prefix cache reuse: **`99.3%–99.5%`** warm hit rate (`0.22–0.23 s` warm prefill), **`0.0%`** bust control.
   - DFlash2 & concurrent batch parity: **`100%` bit-exact**.
 
-[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/releases/tag/v1.0.0
