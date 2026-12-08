@@ -48,7 +48,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "${RUNNER_TEMP}/gitleaks" git --config .gitleaks.toml --redact --verbose
+          "${RUNNER_TEMP}/gitleaks" git --config .gitleaks.toml --log-opts="HEAD" --redact --verbose
           "${RUNNER_TEMP}/gitleaks" dir --config .gitleaks.toml --redact --verbose .
 
   static-checks:
