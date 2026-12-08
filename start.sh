@@ -14,13 +14,14 @@
 #   PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache (~97 GiB at 1M window)
 #   BF16_NGRAM=0 ./start.sh restart    # use bundled FP8 PLE instead of BF16 ngram overlay (~56 GiB disk)
 #   DRAFTS=0 ./start.sh restart        # no drafter (--no-drafts)
+#   PROXY=1 ./start.sh restart         # enable qwen4_consensus_proxy on PORT (engine on 127.0.0.1:ENGINE_PORT)
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  PRESET (default | 512k | 1m-2x), CONTEXT, PARALLEL, MAX_TOKENS, THINKING, REASONING_EFFORT,
 #            THINKING_BUDGET, THINKING_RESERVE, LOOP_GUARD, TOOL_THINK_CLOSE, PROMPT_CACHE_GIB, DRAFTS, DRAFTER,
 #            KV_DTYPE, BF16_NGRAM, VISION, VISION_URLS, VISION_MAX_IMAGES, VISION_IMAGE_TOKENS,
-#            TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
+#            TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT, PROXY, ENGINE_PORT
 #   files    MODEL_DIR, BF16_NGRAM_RAW_DIR, BF16_NGRAM_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, RUNTIME_BASE_IMAGE, HF_CONTAINER_REPO,
 #            PREBUILT_IMAGE, BUILD_LOCAL, NATIVE_FP_DECODE, CONTAINER_NAME
@@ -44,7 +45,11 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576 (the model's window), not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
-for v in THINKING DRAFTS VISION VISION_URLS LOOP_GUARD TOOL_THINK_CLOSE BF16_NGRAM; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+for v in THINKING DRAFTS VISION VISION_URLS LOOP_GUARD TOOL_THINK_CLOSE BF16_NGRAM PROXY; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+if [[ "$PROXY" == 1 ]]; then
+  [[ "$ENGINE_PORT" =~ ^[1-9][0-9]*$ && "$ENGINE_PORT" -le 65535 ]] || die "ENGINE_PORT is a TCP port 1-65535, not $ENGINE_PORT"
+  [[ -f ./proxy/qwen4_consensus_proxy.py ]] || die "PROXY=1 requires proxy/qwen4_consensus_proxy.py"
+fi
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(minimal|low|medium|high|xhigh|max)$ ]] ||
   die "REASONING_EFFORT is minimal, low, medium, high, xhigh or max, not $REASONING_EFFORT"
 [[ -z "$THINKING_BUDGET" || "$THINKING_BUDGET" =~ ^[1-9][0-9]*$ ]] || die "THINKING_BUDGET is a positive token count, not $THINKING_BUDGET"
@@ -102,6 +107,17 @@ AUTH_CURL=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || AUTH_CURL=(-H "Authorization
 API_HOST="$EFF_HOST"; [[ "$EFF_HOST" == 0.0.0.0 || "$EFF_HOST" == "::" ]] && API_HOST=127.0.0.1
 [[ "$API_HOST" == *:* ]] && API_HOST="[$API_HOST]"
 URL="http://$API_HOST:$EFF_PORT"
+CONTAINER_HOST="$HOST"
+CONTAINER_PORT="$PORT"
+ENGINE_URL="$URL"
+if [[ "$PROXY" == 1 ]]; then
+  (( ENGINE_PORT != EFF_PORT )) || die "PROXY=1 requires ENGINE_PORT ($ENGINE_PORT) != PORT ($EFF_PORT)"
+  has_flag --host && die "PROXY=1 does not support overriding --host via extra args; set HOST= instead"
+  has_flag --port && die "PROXY=1 does not support overriding --port via extra args; set PORT= / ENGINE_PORT= instead"
+  CONTAINER_HOST="127.0.0.1"
+  CONTAINER_PORT="$ENGINE_PORT"
+  ENGINE_URL="http://127.0.0.1:$ENGINE_PORT"
+fi
 
 running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 served_name() {
@@ -115,8 +131,8 @@ source ./scripts/banner.sh
 echo
 banner
 printf '\n%s  Mia'"'"'s TensorFold Start Script%s\n' "$M" "$R"
-printf '%s  %s · %s at once · %s-token window · %s KV · %s GiB cache · %s PLE · drafts %s · port %s%s\n\n' "$D" "$MODEL_LABEL" \
-  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "${EFF_CACHE:-auto}" "$( [[ "$BF16_NGRAM" == 1 ]] && echo BF16 || echo FP8 )" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )" "$EFF_PORT" "$R"
+printf '%s  %s · %s at once · %s-token window · %s KV · %s GiB cache · %s PLE · drafts %s · proxy %s · port %s%s\n\n' "$D" "$MODEL_LABEL" \
+  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "${EFF_CACHE:-auto}" "$( [[ "$BF16_NGRAM" == 1 ]] && echo BF16 || echo FP8 )" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )" "$( [[ "$PROXY" == 1 ]] && echo "on (:${ENGINE_PORT}->:${EFF_PORT})" || echo off )" "$EFF_PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -311,9 +327,30 @@ if running; then
   IFS=$'\t' read -r _live_host live_port < <(live_endpoint)
   _live_pids=$(docker top "$CONTAINER_NAME" -eo pid 2>/dev/null | tail -n +2 | paste -sd',' || true)
 fi
-if conflict=$(find_port_conflict "$EFF_HOST" "$EFF_PORT" "$_live_host" "$live_port" "$_live_pids"); then
+_live_proxy_pid=""
+if [[ -f "$PROXY_PID_FILE" ]]; then
+  _cand_pid=$(cat "$PROXY_PID_FILE" 2>/dev/null || true)
+  if [[ "$_cand_pid" =~ ^[0-9]+$ ]] && kill -0 "$_cand_pid" 2>/dev/null; then
+    _live_proxy_pid="$_cand_pid"
+  fi
+fi
+_skip_host="$_live_host"
+_skip_port="$live_port"
+_skip_pids="$_live_pids"
+if [[ -n "$_live_proxy_pid" ]]; then
+  _skip_host="$EFF_HOST"
+  _skip_port="$EFF_PORT"
+  _skip_pids="${_skip_pids:+${_skip_pids},}${_live_proxy_pid}"
+fi
+if conflict=$(find_port_conflict "$EFF_HOST" "$EFF_PORT" "$_skip_host" "$_skip_port" "$_skip_pids"); then
   if (( DRY )); then log "DRY_RUN: $EFF_HOST:$EFF_PORT conflicts with existing listener: $conflict"
   else die "$EFF_HOST:$EFF_PORT is already in use; existing server left untouched: $conflict"; fi
+fi
+if [[ "$PROXY" == 1 ]]; then
+  if conflict=$(find_port_conflict "$CONTAINER_HOST" "$CONTAINER_PORT" "$_live_host" "$live_port" "$_live_pids"); then
+    if (( DRY )); then log "DRY_RUN: $CONTAINER_HOST:$CONTAINER_PORT conflicts with existing listener: $conflict"
+    else die "$CONTAINER_HOST:$CONTAINER_PORT (ENGINE_PORT) is already in use; existing server left untouched: $conflict"; fi
+  fi
 fi
 stopped=0
 if (( DRY )); then
@@ -340,6 +377,9 @@ fi
 if (( ! DRY )) && conflict=$(find_port_conflict "$EFF_HOST" "$EFF_PORT"); then
   die "$EFF_HOST:$EFF_PORT is already in use: $conflict"
 fi
+if (( ! DRY )) && [[ "$PROXY" == 1 ]] && conflict=$(find_port_conflict "$CONTAINER_HOST" "$CONTAINER_PORT"); then
+  die "$CONTAINER_HOST:$CONTAINER_PORT (ENGINE_PORT) is already in use: $conflict"
+fi
 log "Arguments OK, port $EFF_PORT free, ${avail_gb} GiB memory available (this window needs ~$need_gib at start)"
 
 ENV_ARGS=()
@@ -364,7 +404,7 @@ for d in sys.argv[1:]:
                 os.close(fd)
 PY
 fi
-log "tensorfold-native serve $MODEL_MOUNT --name $SERVED_NAME --host $HOST --port $PORT ${SERVE_ARGS[*]}${USER_ARGS[*]+ ${USER_ARGS[*]}}"
+log "tensorfold-native serve $MODEL_MOUNT --name $SERVED_NAME --host $CONTAINER_HOST --port $CONTAINER_PORT ${SERVE_ARGS[*]}${USER_ARGS[*]+ ${USER_ARGS[*]}}"
 here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --gpus all --ipc=host --network host
           --ulimit memlock=-1 --ulimit stack=67108864
@@ -373,15 +413,19 @@ here_cmd=(docker run -d --name "$CONTAINER_NAME"
           ${DRAFT_MOUNT[@]+"${DRAFT_MOUNT[@]}"}
           -v "$KERNEL_CACHE/$KCACHE":/cache
           "$IMAGE"
-          tensorfold-native serve "$MODEL_MOUNT" --name "$SERVED_NAME" --host "$HOST" --port "$PORT"
+          tensorfold-native serve "$MODEL_MOUNT" --name "$SERVED_NAME" --host "$CONTAINER_HOST" --port "$CONTAINER_PORT"
           "${SERVE_ARGS[@]}" ${USER_ARGS[@]+"${USER_ARGS[@]}"})
 if (( DRY )); then
   printf '[dry-run]\n  %s\n' "$(printf '%q ' "${here_cmd[@]}" | sed 's/ $//')"
+  if [[ "$PROXY" == 1 ]]; then
+    printf '[dry-run proxy]\n  UPSTREAM=%s BIND=%s PORT=%s CONTEXT_WINDOW=%s DEFAULT_CONSENSUS=%s TOOL_CONSENSUS_N=%s TOOL_CONSENSUS_RTOK=%s TOOL_QUORUM_CANCEL=%s LOOP_GUARD=%s CONTEXT_COMPACT=%s CONSENSUS_PY_TOOL=%s python3 -u proxy/qwen4_consensus_proxy.py\n' \
+      "$ENGINE_URL" "$EFF_HOST" "$EFF_PORT" "$EFF_CTX" "$DEFAULT_CONSENSUS" "$TOOL_CONSENSUS_N" "$TOOL_CONSENSUS_RTOK" "$TOOL_QUORUM_CANCEL" "$PROXY_LOOP_GUARD" "$CONTEXT_COMPACT" "$CONSENSUS_PY_TOOL"
+  fi
   exit 0
 fi
 "${here_cmd[@]}" >/dev/null
 
-if [[ "${FOREGROUND:-0}" == 1 ]]; then
+if [[ "${FOREGROUND:-0}" == 1 && "$PROXY" != 1 ]]; then
   trap './stop.sh; exit 130' INT TERM
   docker logs -f "$CONTAINER_NAME" || true
   exit "$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null || echo 1)"
@@ -408,7 +452,7 @@ fail() {
 }
 start=$SECONDS
 next_beat=15
-until curl -sf --max-time 5 ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "$URL/health" >/dev/null 2>&1; do
+until curl -sf --max-time 5 ${AUTH_CURL[@]+"${AUTH_CURL[@]}"} "$ENGINE_URL/health" >/dev/null 2>&1; do
   running || fail "the server exited (code $(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")) before it was ready"
   (( SECONDS - start < WAIT_TIMEOUT )) || fail "not ready after ${WAIT_TIMEOUT}s; it is still running: docker logs -f $CONTAINER_NAME"
   a=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
@@ -425,7 +469,46 @@ done
 kill $LOGS_PID 2>/dev/null || true
 sleep 0.3
 LOADED_S=$((SECONDS - start))
-log "Server answered after ${LOADED_S}s"
+log "Engine answered after ${LOADED_S}s"
+
+if [[ "$PROXY" == 1 ]]; then
+  mkdir -p "$LOG_DIR" "$STATE_DIR"
+  log "Starting qwen4_consensus_proxy on ${EFF_HOST}:${EFF_PORT} -> ${ENGINE_URL} (logs: $PROXY_LOG_FILE)"
+  (
+    export UPSTREAM="$ENGINE_URL"
+    export BIND="$EFF_HOST"
+    export PORT="$EFF_PORT"
+    export CONTEXT_WINDOW="$EFF_CTX"
+    export DEFAULT_CONSENSUS TOOL_CONSENSUS_N TOOL_CONSENSUS_RTOK TOOL_QUORUM_CANCEL
+    export LOOP_GUARD="$PROXY_LOOP_GUARD"
+    export CONTEXT_COMPACT CONSENSUS_PY_TOOL
+    [[ -z "${TENSORFOLD_API_KEY:-}" ]] || export TENSORFOLD_API_KEY
+    nohup python3 -u ./proxy/qwen4_consensus_proxy.py > "$PROXY_LOG_FILE" 2>&1 < /dev/null &
+    echo $! > "$PROXY_PID_FILE"
+  )
+  proxy_ready=0
+  for _ in $(seq 1 30); do
+    if curl -sf --max-time 5 "$URL/health" >/dev/null 2>&1; then
+      proxy_ready=1
+      break
+    fi
+    _ppid=$(cat "$PROXY_PID_FILE" 2>/dev/null || true)
+    if [[ ! "$_ppid" =~ ^[0-9]+$ ]] || ! kill -0 "$_ppid" 2>/dev/null; then
+      tail -n 40 "$PROXY_LOG_FILE" 2>/dev/null | sed 's/^/  │ /' >&2 || true
+      die "qwen4_consensus_proxy exited before becoming ready (see $PROXY_LOG_FILE)"
+    fi
+    sleep 1
+  done
+  (( proxy_ready == 1 )) || { tail -n 40 "$PROXY_LOG_FILE" 2>/dev/null | sed 's/^/  │ /' >&2 || true; die "qwen4_consensus_proxy did not answer /health on $URL"; }
+  log "Proxy ready on ${EFF_HOST}:${EFF_PORT} (PID $(cat "$PROXY_PID_FILE"))"
+  if [[ "${FOREGROUND:-0}" == 1 ]]; then
+    trap './stop.sh; exit 130' INT TERM
+    tail -n +1 -f "$PROXY_LOG_FILE" &
+    docker logs -f "$CONTAINER_NAME" || true
+    ./stop.sh
+    exit 0
+  fi
+fi
 
 step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$EFF_NAME")
@@ -443,7 +526,7 @@ cat <<EOF
     API      http://${IP:-<spark-address>}:$EFF_PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
     Model    $SERVE_MODEL_HOST_DIR ($QUANT_LABEL)
-    Window   $EFF_CTX tokens · $EFF_PAR at once · $EFF_KV KV · ${EFF_CACHE:-auto} GiB cache · drafts $( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )
+    Window   $EFF_CTX tokens · $EFF_PAR at once · $EFF_KV KV · ${EFF_CACHE:-auto} GiB cache · drafts $( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off ) · proxy $( [[ "$PROXY" == 1 ]] && echo "on (:$ENGINE_PORT -> :$EFF_PORT, logs: $PROXY_LOG_FILE)" || echo off )
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart
     Stop     ./stop.sh

@@ -7,6 +7,24 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
 
+stop_proxy() {
+  if [[ -f "$PROXY_PID_FILE" ]]; then
+    local pid
+    pid=$(cat "$PROXY_PID_FILE" 2>/dev/null || true)
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      log "Stopping qwen4_consensus_proxy (PID $pid)"
+      kill "$pid" 2>/dev/null || true
+      for _ in 1 2 3 4 5; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+      done
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PROXY_PID_FILE"
+  fi
+}
+stop_proxy
+
 # Distinguish a Docker daemon failure from an absent container; match literal container name.
 names=$(docker ps -a --format '{{.Names}}') || die "cannot query docker daemon"
 if ! printf '%s\n' "$names" | grep -Fxq -- "$CONTAINER_NAME"; then

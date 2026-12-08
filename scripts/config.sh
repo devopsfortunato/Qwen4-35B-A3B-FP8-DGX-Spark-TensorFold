@@ -133,6 +133,18 @@ CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-a3b-tf}"
 SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
+# Optional adaptive consensus + reliability proxy (proxy/qwen4_consensus_proxy.py).
+# PROXY=0 (default): direct tensorfold-native on HOST:PORT.
+# PROXY=1: container listens on 127.0.0.1:ENGINE_PORT (default 8889); host stdlib proxy listens on HOST:PORT.
+PROXY="${PROXY:-0}"
+ENGINE_PORT="${ENGINE_PORT:-8889}"
+DEFAULT_CONSENSUS="${DEFAULT_CONSENSUS:-1}"
+TOOL_CONSENSUS_N="${TOOL_CONSENSUS_N:-4}"
+TOOL_CONSENSUS_RTOK="${TOOL_CONSENSUS_RTOK:-6000}"
+TOOL_QUORUM_CANCEL="${TOOL_QUORUM_CANCEL:-1}"
+PROXY_LOOP_GUARD="${PROXY_LOOP_GUARD:-1}"
+CONTEXT_COMPACT="${CONTEXT_COMPACT:-1}"
+CONSENSUS_PY_TOOL="${CONSENSUS_PY_TOOL:-0}"
 # Optional serving preset (sets defaults for CONTEXT, PARALLEL and PROMPT_CACHE_GIB; explicit env/CLI values still win):
 #   default : 1M x 4 streams, 12 GiB prompt cache (full native 1M window + 4-way concurrency)
 #   512k    : 512K x 4 streams, 36 GiB prompt cache (best multi-session concurrent TTFT; 22+ warm GDN checkpoints)
@@ -221,6 +233,8 @@ MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
 KERNEL_CACHE="${KERNEL_CACHE:-$HOME/.cache/tensorfold-qwen4}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/qwen4-35b-a3b-tf}"
 LOG_DIR="${LOG_DIR:-$HOME/.cache/tensorfold-qwen4/logs}"
+PROXY_PID_FILE="${PROXY_PID_FILE:-$STATE_DIR/proxy.pid}"
+PROXY_LOG_FILE="${PROXY_LOG_FILE:-$LOG_DIR/proxy.log}"
 # Local multi-stage build needs ~40 GB under Docker's root (NVIDIA CUDA/PyTorch builder + build cache);
 # pulling a prebuilt slim 786.7 MB Chainguard runtime image via PREBUILT_IMAGE only needs ~2 GB.
 IMAGE_FREE_GB="${IMAGE_FREE_GB:-40}"
