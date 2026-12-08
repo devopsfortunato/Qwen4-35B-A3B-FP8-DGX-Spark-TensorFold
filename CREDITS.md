@@ -19,3 +19,4 @@ This repository is a thin layer of scripts and CUDA/Zig patches. Almost everythi
 ## Recipe
 
 - **MiaAI-Lab** (Mia's AI Lab): this repository's scripts and `tools/` verification harness, adapted from its [Inkling 2 Mini](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) and [Qwen3.8 Flash Next](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold) DGX Spark TensorFold recipes.
+- **[local-coding-eval](https://github.com/MiaAI-Lab/local-coding-eval)** by MiaAI-Lab: the isolated Docker-sandboxed Backend + Frontend coding evaluation suite (Suite 12 / Core 6) wrapped by `tools/local_coding_eval.py`.

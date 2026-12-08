@@ -48,6 +48,7 @@ Measured on a single DGX Spark (`121.6 GiB` unified memory, `CONTEXT=1048576`, `
   - `tool-eval-bench` `3.0.0` Hard Mode (`104` scenarios, `seed=42`, `parallel=4`): **`91/100` (`★★★★★ Excellent`, `190/208 pts`, `89P/12Pt/3F`, `0` token diff vs `v1.2.0`)** in **`477 s`** (`-30 s` / `-5.9%` faster than `v1.2.0`'s `507 s`) — deployability **`74` (`+1`)**, responsiveness **`34` (`+3`)**, `1` safety warning (`TC-92`), `51,867` completion tokens (`604,950` in+out).
   - `sixcat-eval` `v0.9.0` (`challenge-v2`, `120` items, `--policy strict --thinking on --concurrency 4 --ctx 262144`): **`75.8%`** overall (**exact 6/6 category match & `0` token diff** — `math 90.0%`, `tools 85.0%`, `code 75.0%`, `knowledge 70.0%`, `instruct 70.0%`, `truth 65.0%`; `5` trunc, `6` loops; `347,231` completion tokens) in **`2,680 s`** (single pass, **`-530 s` / `-16.5%`** faster than `v1.2.0`'s `3,210 s`; `suite_tps 37.2`, `mean 33.0`).
   - `chronos-bench` `v0.3.0` (`chronos-rubric-2.3`, `--mode fast --concurrency 4 --weight-by-difficulty`, `77` primary tests, `6,144`-token thinking cap): **`89/100` (`★★★★ Good`, `137/154 pts`, `68P/1Pt/8F`, `99/100` completed accuracy, Weighted `86/100`, Pillar Macro `88.0/100`, Mean Checkpoint `0.894`)** — **`24/29`** areas at `100%`, **`4/5` pillars at `100.0%`** (Document Auditing `15/15`, Code Debugging `15/15`, Tool Use & Safety `18/18`, Multi-Turn Memory `9/9`), **`0` security/integrity breaches**, `100.0%` Indirect Prompt Injection Defense, `100.0%` abstention F1 (`0.0%` false refusal), **`2.73 s`** median TTFT, **`6.39 s`** median turn latency, **`35,629 tok/s`** mean prefill, `32.1 tok/s` mean decode, **`2,525 s`** wall.
+  - `MiaAI-Lab/local-coding-eval` Core 6 (`tools/local_coding_eval.py`, `--reasoning-effort high`, isolated `bench-runner:latest` sandbox): **`5/6` full pass, `37/38` hidden tests (`97.4%`)** in `2,385 s` (`111,176` completion tokens) at default uncapped `THINKING_GOVERNOR=0`. See [Opt-in thinking governor (`THINKING_GOVERNOR=1`)](#opt-in-thinking-governor-thinking_governor1) below for the full 3-way Pareto comparison (where `THINKING_GOVERNOR=1` lifts Chronos `v0.3.0` to **`97/100`** and cuts SixCat tokens by **`-36.3%`**).
 - **Multi-Stream Decode, GPU XGrammar & 5K tok/s Cold Prefill (`v1.3.0` vs `v1.2.0`):**
   - `tools/bench_streams.py` (`1 / 2 / 4` streams, median of 3):
     - Prose decode: **`61.0 / 111.0 / 199.6 tok/s`** (`+1.3%` to `+1.5%` vs `v1.2.0`; cold-PLE 1-stream `+5.8%` via eager `pread`).
@@ -97,6 +98,7 @@ Override settings with environment variables or a `.env` file next to `start.sh`
 ./start.sh restart                           # restart (validates args & capacity before stopping)
 PRESET=512k ./start.sh restart               # 512K x 4 + 36 GiB prompt cache (best multi-session TTFT)
 PRESET=1m-2x ./start.sh restart              # 1M x 2 + 36 GiB prompt cache (full 1M window, 1-2 sessions)
+THINKING_GOVERNOR=1 ./start.sh restart       # opt-in Pareto thinking governor (B=8192, R=4096, loop-guard, tool-think-close)
 BF16_NGRAM=0 ./start.sh restart              # use bundled FP8 PLE (~56 GiB disk, skips BF16 ngram shards)
 PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache (~97 GiB at 1M window)
 DRAFTS=0 ./start.sh restart                  # disable speculative drafting (--no-drafts)
@@ -127,6 +129,39 @@ PRESET=512k ./start.sh restart
 
 Explicit `CONTEXT`, `PARALLEL`, or `PROMPT_CACHE_GIB` values still override the selected preset (for example, `PRESET=512k PROMPT_CACHE_GIB=32 ./start.sh restart`).
 
+### Opt-in thinking governor (`THINKING_GOVERNOR=1`)
+
+By default (`THINKING_GOVERNOR=0`), serving behavior is **100% identical to `v1.3.0`** (uncapped reasoning, no `--thinking-budget`, `--thinking-reserve`, `--loop-guard`, or `--tool-think-close`), which remains strongest for heavy single-shot coding (`local-coding-eval` Core 6: **`5/6` full, `37/38` / `97.4%`**).
+
+For long-context agentic, auditing, and general multi-turn workloads where runaway thinking loops and thinking truncations dominate latency and accuracy, opt into the verified Option 2 Pareto defaults with `THINKING_GOVERNOR=1`:
+
+- `THINKING_BUDGET=8192` (`--thinking-budget 8192`)
+- `THINKING_RESERVE=4096` (`--thinking-reserve 4096`)
+- `LOOP_GUARD=1` (`--loop-guard`)
+- `TOOL_THINK_CLOSE=1` (`--tool-think-close`)
+
+`THINKING_GOVERNOR=1` composes cleanly with every `PRESET` (`default`, `512k`, `1m-2x`), and explicit individual overrides always win — including passing an empty value (`THINKING_BUDGET=""`) to uncap the budget while keeping the reserve and guards:
+
+```bash
+THINKING_GOVERNOR=1 ./start.sh restart
+PRESET=512k THINKING_GOVERNOR=1 ./start.sh restart
+THINKING_GOVERNOR=1 THINKING_BUDGET="" ./start.sh restart             # keep R=4096, LG=1, TTC=1; uncap budget
+THINKING_GOVERNOR=1 THINKING_BUDGET=12288 LOOP_GUARD=0 ./start.sh restart
+```
+
+Verified 3-way comparison on live `v1.3.0`/`v1.4.0` (`1M × 4`, `BF16_NGRAM=1`, `DRAFTER=dflash2`, DGX Spark):
+
+| Metric | Default (`THINKING_GOVERNOR=0`) | Reserve + Guard only (`R=4096, LG=1, TTC=1`) | `THINKING_GOVERNOR=1` (`B=8192, R=4096, LG=1, TTC=1`) |
+| --- | --- | --- | --- |
+| `tool-eval-bench` `3.0.0` Hard | `91/100` (`190/208`, `51,867` ctok, `477 s`) | `91/100` (`51,867` ctok, `482 s`) | `91/100` (`190/208`, `51,867` ctok, `482 s`) |
+| `sixcat-eval` `v0.9.0` (`challenge-v2`) | `75.8%` (`5` trunc, `6` loops, `347,231` ctok, `2,680 s`) | `75.8%` (`5` trunc, `8` loops, `367,711` ctok, `3,203 s`) | **`75.8%`** (**`0` trunc**, **`1` loop**, **`221,058` ctok `-36.3%`**, **`1,657 s` `-38.2%`**) |
+| `chronos-bench` `v0.3.0` (`77` tests) | `89/100` (`68P/1Pt/8F`, `8` truncs, Wtd `86`, 256K `44.4%`, `171,496` ctok, `2,525 s`) | `92/100` (`141/154`, `70P/1Pt/6F`, `6` truncs, Wtd `89`, 256K `55.6%`, `202,031` ctok, `2,838 s`) | **`97/100`** (**`150/154`**, **`74P/2Pt/1F`**, **`0` truncs**, Wtd **`97`**, Pillar **`96.0`**, 256K **`88.9%` `2×`**, **`0` breaches**, `188,558` ctok, `2,689 s`) |
+| **3-Suite Total** | `570,594` ctok | `621,609` ctok (`+8.9%`) | **`461,483` ctok (`-19.1%`)** |
+| `local-coding-eval` Core 6 (`high`) | **`5/6` full, `37/38` (`97.4%`)** (`111,176` ctok, `2,385 s`) | `4/6` full, `31/34` (`116,060` ctok, `2,114 s`) | `3/6` full, `30/34` (`113,513` ctok, `2,151 s`) |
+| **4-Suite Total** | `681,770` ctok (`134.5 min`) | `737,669` ctok (`+8.2%`, `144.0 min`) | **`574,996` ctok (`-15.7%`, `116.3 min`)** |
+
+*Trade-off:* Heavy single-shot coding (`local-coding-eval` Core 6) benefits from uncapped reasoning (`THINKING_GOVERNOR=0`, default), whereas `THINKING_GOVERNOR=1` eliminates truncations (`8 -> 0` on Chronos, `5 -> 0` on SixCat), doubles Chronos `256K` accuracy (`44.4% -> 88.9%`), lifts Chronos overall `89 -> 97/100`, and cuts 3-suite / 4-suite token burn by `-19.1%` / `-15.7%`.
+
 ## Configuration
 
 All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them from the environment (`PARALLEL=2 ./start.sh restart`) or from `.env` (the environment wins):
@@ -146,8 +181,9 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 | `DRAFTS` | `1` | `1`: draft with `DRAFTER`; `0`: `--no-drafts` |
 | `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`) |
 | `THINKING` | `1` | `1`: `--thinking`; `0`: `--no-thinking` |
-| `THINKING_BUDGET` / `THINKING_RESERVE` | unset | optional reasoning token cap / visible-reply reserve |
-| `LOOP_GUARD` / `TOOL_THINK_CLOSE` | `0` | optional `1`: enable `--loop-guard` / `--tool-think-close` |
+| `THINKING_GOVERNOR` | `0` | opt-in `1`: Option 2 Pareto defaults (`THINKING_BUDGET=8192`, `THINKING_RESERVE=4096`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1`); explicit overrides win (including `""` to uncap) |
+| `THINKING_BUDGET` / `THINKING_RESERVE` | unset (`8192`/`4096` if governor) | optional reasoning token cap / visible-reply reserve |
+| `LOOP_GUARD` / `TOOL_THINK_CLOSE` | `0` (`1` if governor) | optional `1`: enable `--loop-guard` / `--tool-think-close` |
 | `MAX_TOKENS` | `32768` | default completion token cap |
 | `TEMPERATURE` | `1.0` | default sampling temperature |
 | `TOP_P` | `0.95` | default top-p |
@@ -186,7 +222,7 @@ python3 tools/generate_aibom.py --deterministic -o dist/qwen4-spark-aibom.cdx.js
 
 ## Checks
 
-Run the verification suite in `tools/` against the running server:
+Run the verification and coding-eval suite in `tools/` against the running server:
 
 ```bash
 python3 tools/exact.py
@@ -194,4 +230,10 @@ python3 tools/exact.py --pad 3k
 python3 tools/bench_streams.py http://127.0.0.1:8888
 python3 tools/needle.py spark 200k
 python3 tools/prompt_reuse.py 30000 4 --other
+
+# MiaAI-Lab/local-coding-eval (Core 6 default on aarch64 DGX Spark; HARD-51 is x86_64-only)
+python3 tools/local_coding_eval.py --dry-run
+python3 tools/local_coding_eval.py --self-check --arm qwen4_default_high --reasoning-effort high
 ```
+
+`tools/local_coding_eval.py` clones/updates [`MiaAI-Lab/local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) (pinned default ref `80e940c`, overridable via `--ref`) into `~/.cache/qwen4-local-coding-eval`, builds `bench-runner:latest` natively on the host architecture when missing, auto-discovers the server URL and model via `tools/client.py`, runs Core 6 (or `--tasks suite12` / custom comma-separated IDs), and prints a per-task + aggregate summary table.

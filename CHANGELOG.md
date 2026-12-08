@@ -8,6 +8,40 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-08
+
+### Added
+
+- **Opt-In Pareto Thinking Governor (`THINKING_GOVERNOR=1` in `scripts/config.sh` and `start.sh`):**
+  - Keeps default (`THINKING_GOVERNOR=0` / unset) **100.00% identical to `v1.3.0`** (zero extra serve flags, uncapped reasoning).
+  - Setting `THINKING_GOVERNOR=1` enables the verified Option 2 Pareto defaults: `THINKING_BUDGET=8192`, `THINKING_RESERVE=4096`, `LOOP_GUARD=1` (`--loop-guard`), and `TOOL_THINK_CLOSE=1` (`--tool-think-close`).
+  - Explicit overrides always win (including `THINKING_BUDGET=""` or `THINKING_RESERVE=""` to uncap while keeping the remaining governor knobs, or explicit values such as `THINKING_BUDGET=12288 LOOP_GUARD=0 TOOL_THINK_CLOSE=0`), and it composes cleanly with every `PRESET` (`default`, `512k`, `1m-2x`).
+  - Added `THINKING_GOVERNOR` validation (`0` or `1`), usage documentation, and active governor summary line in `start.sh`.
+- **Integrated `MiaAI-Lab/local-coding-eval` Runner (`tools/local_coding_eval.py`):**
+  - Zero-dependency Python stdlib runner wrapping [`MiaAI-Lab/local-coding-eval`](https://github.com/MiaAI-Lab/local-coding-eval) (pinned default ref `80e940c` with `--ref` override).
+  - Auto-discovers endpoint and model via `tools/client.py` (with `--url` / `--model` overrides), clones/updates into `~/.cache/qwen4-local-coding-eval` (`--repo-dir`), builds `bench-runner:latest` natively on the host architecture when missing (defaulting to Suite 12 Core 6 on `aarch64` DGX Spark since `HARD-51` is `x86_64`-only), supports `--self-check`, `--tasks`, `--arm`, `--reasoning-effort` (default `high`), `--out-dir`, `--dry-run`, and prints a per-task + aggregate summary table.
+  - Credited `MiaAI-Lab/local-coding-eval` in `CREDITS.md` and documented usage in `README.md`.
+
+### Verification (DGX Spark, 3-Way Pareto Sweep on Live `v1.3.0`/`v1.4.0`)
+
+- **Default (`THINKING_GOVERNOR=0`):**
+  - `tool-eval-bench 3.0.0` Hard: `91/100` (`190/208`, `51,867` ctok, `477 s`).
+  - `sixcat-eval v0.9.0`: `75.8%` (`5` trunc, `6` loops, `347,231` ctok, `2,680 s`).
+  - `chronos-bench v0.3.0`: `89/100` (`68P/1Pt/8F`, `8` truncs, Wtd `86`, 256K `44.4%`, `171,496` ctok, `2,525 s`).
+  - 3-suite total: `570,594` ctok.
+  - `local-coding-eval` Core 6: **`5/6` full, `37/38` (`97.4%`)** (`111,176` ctok, `2,385 s`).
+  - 4-suite total: `681,770` ctok (`134.5 min`).
+- **Reserve + Guard only (`R=4096, LG=1, TTC=1`, no budget):**
+  - `tool-eval-bench`: `91/100` (`51,867` ctok, `482 s`); `sixcat-eval`: `75.8%` (`5` trunc, `8` loops, `367,711` ctok, `3,203 s`); `chronos-bench v0.3.0`: `92/100` (`141/154`, `70P/1Pt/6F`, `6` truncs, Wtd `89`, 256K `55.6%`, `202,031` ctok, `2,838 s`); 3-suite: `621,609` ctok (`+8.9%`); `local-coding-eval` Core 6: `4/6` full, `31/34` (`116,060` ctok, `2,114 s`); 4-suite: `737,669` ctok (`+8.2%`, `144.0 min`).
+- **`THINKING_GOVERNOR=1` (`B=8192, R=4096, LG=1, TTC=1`):**
+  - `tool-eval-bench 3.0.0` Hard: `91/100` (`190/208`, `51,867` ctok, `482 s`).
+  - `sixcat-eval v0.9.0`: **`75.8%` (`0` trunc, `1` loop, `221,058` ctok `-36.3%`, `1,657 s` `-38.2%`)**.
+  - `chronos-bench v0.3.0`: **`97/100` (`150/154`, `74P/2Pt/1F`, `0` truncs, Wtd `97`, Pillar `96.0`, 256K `88.9%` `2×`, `0` breaches, `188,558` ctok, `2,689 s`)**.
+  - 3-suite total: **`461,483` ctok (`-19.1%`)**.
+  - `local-coding-eval` Core 6: `3/6` full, `30/34` (`113,513` ctok, `2,151 s`; heavy single-shot coding benefits from uncapped default).
+  - 4-suite total: **`574,996` ctok (`-15.7%`, `116.3 min`)**.
+- **Runtime & Static Gates:** Verified `DRY_RUN=1` flag matrix (default, `THINKING_GOVERNOR=1`, `THINKING_GOVERNOR=1 THINKING_BUDGET=""`, `THINKING_GOVERNOR=1 PRESET=512k`), `tools/local_coding_eval.py --dry-run`, live `THINKING_GOVERNOR=1 ./start.sh restart` container flag + smoke verification, and clean default (`THINKING_GOVERNOR=0`) restore on DGX Spark.
+
 ## [1.3.0] - 2026-12-07
 
 ### Performance & Blackwell `sm_121` Kernels (`patches/0015`–`0017`, `0` SASS Spills, `0` Token Diff)
@@ -115,7 +149,8 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   - Prefix cache reuse: **`99.3%–99.5%`** warm hit rate (`0.22–0.23 s` warm prefill), **`0.0%`** bust control.
   - DFlash2 & concurrent batch parity: **`100%` bit-exact**.
 
-[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.0.0...v1.1.0
