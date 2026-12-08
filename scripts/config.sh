@@ -176,10 +176,20 @@ VISION_IMAGE_TOKENS="${VISION_IMAGE_TOKENS:-}"
 
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-}"
-THINKING_BUDGET="${THINKING_BUDGET:-}"
-THINKING_RESERVE="${THINKING_RESERVE:-}"
-LOOP_GUARD="${LOOP_GUARD:-0}"
-TOOL_THINK_CLOSE="${TOOL_THINK_CLOSE:-0}"
+# Opt-in Pareto thinking governor (default 0: 100% identical uncapped v1.3.0 behavior).
+# Set THINKING_GOVERNOR=1 for verified Option 2 defaults (budget=8192, reserve=4096, loop-guard, tool-think-close).
+# Explicit overrides win, including THINKING_BUDGET="" or THINKING_RESERVE="" to uncap while keeping the rest.
+THINKING_GOVERNOR="${THINKING_GOVERNOR:-0}"
+if [[ "$THINKING_GOVERNOR" == 1 ]]; then
+  _gov_budget=8192; _gov_reserve=4096; _gov_loop=1; _gov_tool_close=1
+else
+  _gov_budget=""; _gov_reserve=""; _gov_loop=0; _gov_tool_close=0
+fi
+THINKING_BUDGET="${THINKING_BUDGET-$_gov_budget}"
+THINKING_RESERVE="${THINKING_RESERVE-$_gov_reserve}"
+LOOP_GUARD="${LOOP_GUARD:-$_gov_loop}"
+TOOL_THINK_CLOSE="${TOOL_THINK_CLOSE:-$_gov_tool_close}"
+unset _gov_budget _gov_reserve _gov_loop _gov_tool_close
 # Default 12 GiB prompt cache cap (~900k FP8 tokens) for 1M x 4, or 36 GiB under PRESET=512k / PRESET=1m-2x, plus
 # 8 GiB OS reserve keeps weights + lanes + cache comfortably inside a 121.6 GiB Spark. Override via PROMPT_CACHE_GIB.
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-$_preset_cache}"
