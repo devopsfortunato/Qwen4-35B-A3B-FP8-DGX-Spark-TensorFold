@@ -1,0 +1,546 @@
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+index 4436aadc..97d52185 100644
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -50,6 +50,12 @@ pub const Request = struct {
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: ?u32 = null,
++    /// Stage-1 wrap-up note written once inside the open think block at ``think_warn_at`` tokens (0 or empty: off).
++    think_warn: []const u32 = &.{},
++    think_warn_at: u32 = 0,
++    /// Stage-2 wrap-up note written once inside the open think block at ``think_warn2_at`` tokens (0 or empty: off).
++    think_warn2: []const u32 = &.{},
++    think_warn2_at: u32 = 0,
+     /// Reply tokens after ``think_end`` at most, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).
+     answer_max: u32 = 0,
+     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 38450a55..e1dcd8a1 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -111,6 +111,10 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .think_budget = r.think_budget,
+         .think_close = r.think_close,
+         .think_end = if (r.think_end) |t| t else -1,
++        .think_warn = r.think_warn,
++        .think_warn_at = r.think_warn_at,
++        .think_warn2 = r.think_warn2,
++        .think_warn2_at = r.think_warn2_at,
+         .answer_max = r.answer_max,
+         .logprobs = r.logprobs,
+         .prompt_logprobs = r.prompt_logprobs,
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index 6c731c51..b434e14c 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -288,14 +288,14 @@ test "the loop guard matches drafted and plain, reports its period, and answers
+     try std.testing.expect(off[0].finished and off[0].reason == .length and off[0].emitted.len == 400);
+ }
+ 
+-test "a cycle in the answer does not refire or reclose" {
++test "a cycle in the answer stops cleanly without reclosing" {
+     const plain = try runGuard(&.{.{ .prompt = &p2, .drafts = false, .max_new = 800, .answer_cycles = true }}, 5000);
+     defer freeGuard(plain);
+     const drafted = try runGuard(&.{.{ .prompt = &p2, .max_new = 800, .answer_cycles = true }}, 5000);
+     defer freeGuard(drafted);
+     try std.testing.expectEqualSlices(u32, plain[0].emitted, drafted[0].emitted);
+     try std.testing.expectEqual(@as(?u32, 3), plain[0].period);
+-    try std.testing.expect(plain[0].finished and plain[0].reason == .length);
++    try std.testing.expect(plain[0].finished and plain[0].reason == .stop and plain[0].emitted.len < 800);
+     var close_count: usize = 0;
+     for (plain[0].emitted) |token| close_count += @intFromBool(token == 90);
+     try std.testing.expectEqual(@as(usize, 1), close_count);
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 89cc3f98..6d0415a4 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -50,13 +50,24 @@ fn cycleAt(head: []const u32, tail: []const u32, n: usize) ?u32 {
+     return null;
+ }
+ 
+-/// Return the first token index in a candidate batch that would fire the guard.
++/// Return the first token index in a candidate batch that would fire the guard (reasoning or post-think content).
+ pub fn loopCut(s: *const Stream, tokens: []const u32) ?usize {
+-    if (!s.loop_guard or !s.think_open or s.think_end < 0 or s.loop_period != null) return null;
+-    for (tokens, 0..) |token, i| {
+-        if (@as(i64, token) == s.think_end) return null;
+-        const n = s.emitted().len + i + 1;
+-        if (cycleAt(s.emitted(), tokens, n) != null or s.long_loop.cycleAt(s.emitted(), tokens, n) != null) return i;
++    if (!s.loop_guard) return null;
++    if (s.think_open) {
++        if (s.think_end < 0 or s.loop_period != null) return null;
++        for (tokens, 0..) |token, i| {
++            if (@as(i64, token) == s.think_end) return null;
++            const n = s.emitted().len + i + 1;
++            if (cycleAt(s.emitted(), tokens, n) != null or s.long_loop.cycleAt(s.emitted(), tokens, n) != null) return i;
++        }
++        return null;
++    }
++    if (s.content_loop_period != null) return null;
++    const from = s.contentFrom() orelse return null;
++    const head = s.emitted()[from..];
++    for (tokens, 0..) |_, i| {
++        const n = head.len + i + 1;
++        if (cycleAt(head, tokens, n) != null or s.content_long_loop.cycleAt(head, tokens, n) != null) return i;
+     }
+     return null;
+ }
+@@ -133,6 +144,10 @@ pub const Spec = struct {
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: i64 = -1,
++    think_warn: []const u32 = &.{}, // stage-1 wrap-up note written once inside the open block at `think_warn_at`
++    think_warn_at: u32 = 0,
++    think_warn2: []const u32 = &.{}, // stage-2 wrap-up note written once inside the open block at `think_warn2_at`
++    think_warn2_at: u32 = 0,
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
+     loop_guard: bool = false,
+@@ -173,6 +188,12 @@ pub const Stream = struct {
+     think_budget: u32,
+     think_close: []const u32,
+     think_end: i64,
++    think_warn: []const u32 = &.{},
++    think_warn_at: u32 = 0,
++    think_warn2: []const u32 = &.{},
++    think_warn2_at: u32 = 0,
++    warned: bool = false, // stage-1 warning written
++    warned2: bool = false, // stage-2 warning written: the next cut is the budget's close
+     think_open: bool,
+     answer_max: u32,
+     answer_from: ?usize = null, // emitted() index after the first `think_end`: the answer starts there
+@@ -180,7 +201,9 @@ pub const Stream = struct {
+     loop_guard: bool,
+     loop_stop: bool = false,
+     loop_period: ?u32 = null,
++    content_loop_period: ?u32 = null,
+     long_loop: long_loop.Index = .{}, // the reasoning's runs, for passages repeated verbatim (long_loop.zig)
++    content_long_loop: long_loop.Index = .{}, // post-</think> content runs, isolated from reasoning
+     chunks: []const u32,
+     message_starts: []const u32,
+     history_len: u32,
+@@ -277,6 +300,10 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
++            .think_warn = spec.think_warn,
++            .think_warn_at = spec.think_warn_at,
++            .think_warn2 = spec.think_warn2,
++            .think_warn2_at = spec.think_warn2_at,
+             .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+             .answer_max = spec.answer_max,
+             .loop_guard = spec.loop_guard,
+@@ -318,6 +345,7 @@ pub const Stream = struct {
+         s.prefill_widths.deinit(gpa);
+         s.force.deinit(gpa);
+         s.long_loop.deinit(gpa);
++        s.content_long_loop.deinit(gpa);
+         s.dropRoundState(gpa);
+     }
+ 
+@@ -405,29 +433,61 @@ pub const Stream = struct {
+         return s.think_open and s.think_budget > 0 and s.think_close.len > 0;
+     }
+ 
+-    /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
++    /// Stage-1 warning is still due: written inside the open block with room left before the budget's close.
++    fn warnDue(s: *const Stream) bool {
++        return !s.warned and s.think_warn.len > 0 and s.think_warn_at > 0 and s.think_warn_at + s.think_warn.len < s.think_budget;
++    }
++
++    /// Stage-2 warning is still due: written inside the open block after stage 1, with room left before the close.
++    fn warn2Due(s: *const Stream) bool {
++        return !s.warned2 and s.think_warn2.len > 0 and s.think_warn2_at > 0 and s.think_warn2_at + s.think_warn2.len < s.think_budget;
++    }
++
++    /// The reply length the next forced write falls at: stage-1 warning, stage-2 warning, then the budget's close.
++    fn cutAt(s: *const Stream) u32 {
++        if (s.warnDue()) return s.think_warn_at;
++        if (s.warn2Due()) return s.think_warn2_at;
++        return s.think_budget;
++    }
++
++    /// The index the thinking budget replaces with the next forced write's first token, or null if the block closed first.
+     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
+         if (!s.budgetActive()) return null;
+         const done = s.emitted().len;
++        const at = s.cutAt();
+         for (tokens, 0..) |t, i| {
+-            if (done + i + 1 >= s.think_budget) return i;
++            if (done + i + 1 >= at) return i;
+             if (@as(i64, t) == s.think_end) return null;
+         }
+         return null;
+     }
+ 
+-    /// The thinking budget's cut falls within the next `rows` tokens.
++    /// The thinking budget's next forced cut falls within the next `rows` tokens.
+     pub fn budgetWithin(s: *const Stream, rows: usize) bool {
+-        return s.budgetActive() and s.emitted().len + rows >= s.think_budget;
++        return s.budgetActive() and s.emitted().len + rows >= s.cutAt();
+     }
+ 
+-    /// Python `think_cut([-1]) == 0`: the next position is the budget's cut.
++    /// Python `think_cut([-1]) == 0`: the next position is the budget's next cut.
+     pub fn cutsNext(s: *const Stream) bool {
+-        return s.budgetActive() and s.emitted().len + 1 >= s.think_budget;
++        return s.budgetActive() and s.emitted().len + 1 >= s.cutAt();
+     }
+ 
+-    /// Begin the thinking budget's close: its first token now, the rest forced after it.
++    /// Begin the thinking budget's next forced write (stage-1 warning, stage-2 warning, or final close).
+     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
++        if (s.warnDue()) {
++            try s.force.ensureTotalCapacity(gpa, s.think_warn.len - 1);
++            s.warned = true;
++            s.force.clearRetainingCapacity();
++            s.force.appendSliceAssumeCapacity(s.think_warn[1..]);
++            return s.think_warn[0];
++        }
++        if (s.warn2Due()) {
++            try s.force.ensureTotalCapacity(gpa, s.think_warn2.len - 1);
++            s.warned2 = true;
++            s.force.clearRetainingCapacity();
++            s.force.appendSliceAssumeCapacity(s.think_warn2[1..]);
++            return s.think_warn2[0];
++        }
+         try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
+         s.think_open = false;
+         s.force.clearRetainingCapacity();
+@@ -435,13 +495,26 @@ pub const Stream = struct {
+         return s.think_close[0];
+     }
+ 
+-    /// Tokens a round may commit before the length limit or the thinking budget's cut.
++    /// Tokens a round may commit before the length limit or the thinking budget's next cut.
+     pub fn draftRoom(s: *const Stream) i64 {
+         var room = s.budgetLeft();
+-        if (s.budgetActive()) room = @min(room, @as(i64, s.think_budget) - @as(i64, @intCast(s.emitted().len)));
++        if (s.budgetActive()) room = @min(room, @as(i64, s.cutAt()) - @as(i64, @intCast(s.emitted().len)));
+         return room;
+     }
+ 
++    /// Start index of visible content in `emitted()`, or null while inside `<think>` or draining `think_close`.
++    fn contentFrom(s: *const Stream) ?usize {
++        if (s.think_open) return null;
++        if (s.think_end < 0) return 0;
++        return s.answer_from;
++    }
++
++    fn contentLongCycle(s: *Stream, content: []const u32) ?u32 {
++        const period = s.content_long_loop.cycleAt(content, &.{}, content.len);
++        s.content_long_loop.addAssumeCapacity(content);
++        return period;
++    }
++
+     pub fn isEos(s: *const Stream, token: u32) bool {
+         return std.mem.indexOfScalar(u32, s.eos, token) != null;
+     }
+@@ -479,6 +552,18 @@ pub const Stream = struct {
+             }
+             try s.long_loop.reserve(gpa, s.emitted().len + end);
+         }
++        if (s.loop_guard and s.content_loop_period == null) {
++            if (s.contentFrom()) |from| {
++                try s.content_long_loop.reserve(gpa, s.emitted().len - from + tokens.len);
++            } else if (s.think_end >= 0) {
++                for (tokens, 0..) |t, idx| {
++                    if (@as(i64, t) == s.think_end) {
++                        if (idx + 1 < tokens.len) try s.content_long_loop.reserve(gpa, tokens.len - idx - 1);
++                        break;
++                    }
++                }
++            }
++        }
+         var landed: usize = 0;
+         for (tokens, 0..) |t, i| {
+             if (s.finished) break;
+@@ -506,6 +591,11 @@ pub const Stream = struct {
+             }
+             const guarded = s.loop_guard and s.think_open and s.think_end >= 0 and s.loop_period == null;
+             const fire = if (guarded) detectLoop(s.emitted()) orelse s.longCycle() else null;
++            const content_from = if (s.loop_guard and !s.think_open and s.content_loop_period == null) s.contentFrom() else null;
++            const fire_content = if (content_from) |from| blk: {
++                const content = s.emitted()[from..];
++                break :blk detectLoop(content) orelse s.contentLongCycle(content);
++            } else null;
+             if (s.isEos(t) or s.stopped()) {
+                 s.finished = true;
+                 s.reason = .stop;
+@@ -523,6 +613,12 @@ pub const Stream = struct {
+                     s.force.appendSliceAssumeCapacity(s.think_close);
+                 }
+                 break;
++            } else if (fire_content) |period| {
++                s.content_loop_period = period;
++                if (s.loop_period == null) s.loop_period = period;
++                s.finished = true;
++                s.reason = if (s.budgetLeft() <= 0) .length else .stop;
++                break;
+             } else if (s.budgetLeft() <= 0) {
+                 s.finished = true;
+                 s.reason = .length;
+diff --git a/zig/src/core/lanes/stream_test.zig b/zig/src/core/lanes/stream_test.zig
+index 2fb38653..cf610dc8 100644
+--- a/zig/src/core/lanes/stream_test.zig
++++ b/zig/src/core/lanes/stream_test.zig
+@@ -41,3 +41,114 @@ test "answer_max limits the reply after the think block, not the reasoning" {
+     try std.testing.expectEqual(@as(usize, 4), try long.commit(gpa, &.{ 5, 6, 7, 8, 9 }, &.{}));
+     try std.testing.expectEqual(Reason.length, long.reason);
+ }
++
++test "two-stage soft thinking landing fires warn1, warn2, then close, and is a no-op when budget is 0" {
++    const gpa = std.testing.allocator;
++    const w1 = [_]u32{ 501, 502 };
++    const w2 = [_]u32{ 601, 602, 603 };
++    const close = [_]u32{ 90, 91, 92 };
++    var s = try Stream.init(gpa, .{
++        .id = "soft",
++        .prompt = &.{1},
++        .max_new = 100,
++        .think_budget = 20,
++        .think_close = &close,
++        .think_end = 91,
++        .think_warn = &w1,
++        .think_warn_at = 10,
++        .think_warn2 = &w2,
++        .think_warn2_at = 15,
++    });
++    defer s.deinit(gpa);
++    for (0..9) |i| _ = try s.commit(gpa, &.{@intCast(100 + i)}, &.{});
++    try std.testing.expect(s.cutsNext());
++    const t1 = try s.startClose(gpa);
++    try std.testing.expectEqual(@as(u32, 501), t1);
++    try std.testing.expect(s.think_open and s.warned and !s.warned2);
++    _ = try s.commit(gpa, &.{t1}, &.{});
++    while (s.popForce()) |f| _ = try s.commit(gpa, &.{f}, &.{});
++    // advance to stage-2 cut (emitted len = 11 -> advance 3 tokens to 14, next is 15)
++    for (0..3) |i| _ = try s.commit(gpa, &.{@intCast(200 + i)}, &.{});
++    try std.testing.expect(s.cutsNext());
++    const t2 = try s.startClose(gpa);
++    try std.testing.expectEqual(@as(u32, 601), t2);
++    try std.testing.expect(s.think_open and s.warned and s.warned2);
++    _ = try s.commit(gpa, &.{t2}, &.{});
++    while (s.popForce()) |f| _ = try s.commit(gpa, &.{f}, &.{});
++    // advance to budget close (emitted len = 17 -> advance 2 tokens to 19, next is 20)
++    for (0..2) |i| _ = try s.commit(gpa, &.{@intCast(300 + i)}, &.{});
++    try std.testing.expect(s.cutsNext());
++    const tc = try s.startClose(gpa);
++    try std.testing.expectEqual(@as(u32, 90), tc);
++    try std.testing.expect(!s.think_open);
++
++    // budget == 0 is a 100% no-op even if warn slices are populated
++    var off = try Stream.init(gpa, .{
++        .id = "off",
++        .prompt = &.{1},
++        .max_new = 50,
++        .think_budget = 0,
++        .think_close = &close,
++        .think_end = 91,
++        .think_warn = &w1,
++        .think_warn_at = 10,
++        .think_warn2 = &w2,
++        .think_warn2_at = 15,
++    });
++    defer off.deinit(gpa);
++    for (0..30) |i| {
++        try std.testing.expect(!off.cutsNext());
++        _ = try off.commit(gpa, &.{@intCast(100 + i)}, &.{});
++    }
++    try std.testing.expect(!off.warned and !off.warned2);
++}
++
++test "content loop guard stops exact post-think short and long loops without false-triggering on drafted-then-emitted content" {
++    const gpa = std.testing.allocator;
++    const close = [_]u32{ 90, 91, 92 };
++    // 1. Short cycle after </think> terminates cleanly with .stop
++    var s = try Stream.init(gpa, .{ .id = "cshort", .prompt = &.{1}, .max_new = 600, .think_close = &close, .think_end = 91, .loop_guard = true });
++    defer s.deinit(gpa);
++    _ = try s.commit(gpa, &.{ 10, 11, 91 }, &.{});
++    try std.testing.expect(!s.think_open and s.answer_from.? == 3);
++    var rep: std.ArrayList(u32) = .empty;
++    defer rep.deinit(gpa);
++    for (0..loop_warm_in) |i| try rep.append(gpa, @intCast(1000 + i));
++    for (0..260) |_| try rep.append(gpa, 42);
++    const cut = stream.loopCut(&s, rep.items);
++    try std.testing.expectEqual(@as(?usize, loop_warm_in + stream.loop_min_run), cut);
++    const landed = try s.commit(gpa, rep.items, &.{});
++    try std.testing.expectEqual(@as(usize, loop_warm_in + stream.loop_min_run + 1), landed);
++    try std.testing.expect(s.finished and s.reason == .stop and s.content_loop_period.? == 1 and s.loop_period.? == 1);
++
++    // 2. Repeating a 1,100-token block drafted inside <think> verbatim in content does NOT false-trigger
++    var iso = try Stream.init(gpa, .{ .id = "iso", .prompt = &.{1}, .max_new = 4000, .think_close = &close, .think_end = 91, .loop_guard = true });
++    defer iso.deinit(gpa);
++    var block: [1100]u32 = undefined;
++    for (&block, 0..) |*t, i| t.* = @intCast(5000 + i);
++    _ = try iso.commit(gpa, &block, &.{});
++    _ = try iso.commit(gpa, &.{91}, &.{});
++    _ = try iso.commit(gpa, &block, &.{});
++    try std.testing.expect(!iso.finished and iso.content_loop_period == null and iso.loop_period == null);
++
++    // 3. Long cycle strictly inside content DOES trigger and stops cleanly
++    var lc = try Stream.init(gpa, .{ .id = "clong", .prompt = &.{1}, .max_new = 5000, .think_close = &close, .think_end = 91, .loop_guard = true });
++    defer lc.deinit(gpa);
++    _ = try lc.commit(gpa, &.{ 5, 91 }, &.{});
++    var passage: [120]u32 = undefined;
++    for (&passage, 0..) |*t, i| t.* = @intCast(2000 + i);
++    var cbuf: std.ArrayList(u32) = .empty;
++    defer cbuf.deinit(gpa);
++    for (0..200) |i| try cbuf.append(gpa, @intCast(9000 + i));
++    while (cbuf.items.len < 2000) try cbuf.append(gpa, passage[(cbuf.items.len - 200) % passage.len]);
++    const landed_long = try lc.commit(gpa, cbuf.items, &.{});
++    try std.testing.expect(lc.finished and lc.reason == .stop and lc.content_loop_period.? == 120);
++    try std.testing.expectEqual(@as(usize, 200 + 120 + 1024), landed_long);
++
++    // 4. loop_guard == false is a 100% no-op on repeating content
++    var off = try Stream.init(gpa, .{ .id = "coff", .prompt = &.{1}, .max_new = 600, .think_close = &close, .think_end = 91, .loop_guard = false });
++    defer off.deinit(gpa);
++    _ = try off.commit(gpa, &.{ 10, 91 }, &.{});
++    try std.testing.expectEqual(rep.items.len, try off.commit(gpa, rep.items, &.{}));
++    try std.testing.expect(!off.finished and off.content_loop_period == null);
++}
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 7e092ffd..61a3122a 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -353,8 +353,60 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+             request.think_end = srv.think_close_end;
+         }
+         @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
++        // Two-stage soft thinking landing cues inside <think> when thinking_budget > 0 (no-op when budget == 0).
++        if (request.think_budget >= 512 and request.think_close.len > 0) {
++            const b: u64 = request.think_budget;
++            var w1_end: u64 = 0;
++            if (srv.think_warn.len > 0) {
++                const w1_raw: ?i64 = if (f.get("thinking_warn_at")) |v| (if (v == .null) null else v.int64() orelse 0) else null;
++                if (w1_raw) |ov| if (ov < 0) return cx.refuse("thinking_warn_at must be at least 0");
++                const w1: u64 = if (w1_raw) |ov|
++                    (if (ov > 0) @intCast(@min(ov, std.math.maxInt(u32))) else 0)
++                else if (srv.think_warn_pct > 0 and srv.think_warn_pct < 100) blk: {
++                    const pct = b * srv.think_warn_pct / 100;
++                    break :blk if (srv.think_warn_max > 0) @min(pct, @as(u64, srv.think_warn_max)) else pct;
++                } else 0;
++                if (w1 > 0 and w1 + srv.think_warn.len < b) {
++                    request.think_warn = srv.think_warn;
++                    request.think_warn_at = @intCast(w1);
++                    w1_end = w1 + srv.think_warn.len;
++                }
++            }
++            if (srv.think_warn2.len > 0) {
++                const w2_raw: ?i64 = if (f.get("thinking_warn2_at")) |v| (if (v == .null) null else v.int64() orelse 0) else null;
++                if (w2_raw) |ov| if (ov < 0) return cx.refuse("thinking_warn2_at must be at least 0");
++                const w2: u64 = if (w2_raw) |ov|
++                    (if (ov > 0) @intCast(@min(ov, std.math.maxInt(u32))) else 0)
++                else if (srv.think_warn2_pct > 0 and srv.think_warn2_pct < 100)
++                    b * srv.think_warn2_pct / 100
++                else
++                    0;
++                if (w2 > w1_end and w2 + srv.think_warn2.len < b) {
++                    request.think_warn2 = srv.think_warn2;
++                    request.think_warn2_at = @intCast(w2);
++                }
++            }
++        }
+         // The answer quota is separate only on engines that enforce it.
+         if (srv.info.capability(.answer_limit)) @import("thinking_reserve.zig").apply(&request, srv.config.thinking_reserve, if (window > 0) window - n else std.math.maxInt(u32), srv.think_close_end);
++        if (f.get("answer_max")) |am| if (am != .null) {
++            const v = am.int64() orelse return cx.refuse("answer_max must be an integer or null");
++            if (v < 0) return cx.refuse("answer_max must be at least 0");
++            if (v > 0) {
++                if (!srv.info.capability(.answer_limit))
++                    return cx.refuse("answer_max is not supported by this native engine");
++                const room: u64 = if (window > 0) @intCast(@max(0, window - n)) else std.math.maxInt(u32);
++                const capped: u32 = @intCast(@min(@as(u64, @intCast(v)), @min(room, std.math.maxInt(u32))));
++                request.answer_max = capped;
++                if (request.think_end == null) request.think_end = srv.think_close_end;
++            }
++        };
++        if (request.think_budget > 0 and request.answer_max > 0 and request.think_close.len > 0) {
++            const bound = @as(u64, request.think_budget) +| @as(u64, @intCast(request.think_close.len)) +| @as(u64, request.answer_max);
++            if (bound < request.max_tokens) request.max_tokens = @intCast(bound);
++        }
++    } else if (srv.config.loop_guard and !srv.config.loop_stop) {
++        request.loop_guard = true;
+     }
+     request.logprobs = input.logprobs;
+     request.prompt_logprobs = input.promptRows();
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index b63c5f9c..09112ac5 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -61,7 +61,7 @@ pub fn stopOptions(cx: *Cx, fields: Value) errors.Refused!Stops {
+     return out;
+ }
+ 
+-const integer_fields = [_][]const u8{ "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "top_k" };
++const integer_fields = [_][]const u8{ "answer_max", "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "thinking_warn2_at", "thinking_warn_at", "top_k" };
+ 
+ /// ``parse_numbers``: the body with its numeric fields as numbers, or Python's refusal.
+ pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index c9554413..74e97300 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -150,7 +150,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
+     };
+     const sampling = try json.newObject(cx.a);
+-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
++    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "thinking_warn_at", "thinking_warn2_at", "answer_max", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+     try grammar.refusal(cx, body);
+     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
+     if (body.field("parallel_tool_calls")) |p| if (p == .bool and !p.bool) try sampling.put(cx.a, "tool_call_single", .{ .bool = true });
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 3434cfa9..71c45973 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -53,6 +53,13 @@ pub fn nameStructure(format: ?[]const u8, request: *api.Request) void {
+     if (request.structure) |*st| st.field = name;
+ }
+ 
++/// An environment text setting: unset keeps `default`; "0" or empty turns it off.
++fn envText(name: [*:0]const u8, default: []const u8) []const u8 {
++    const v = std.c.getenv(name) orelse return default;
++    const t = std.mem.span(v);
++    return if (t.len == 0 or std.mem.eql(u8, t, "0")) "" else t;
++}
++
+ pub const Server = struct {
+     gpa: Allocator,
+     io: std.Io,
+@@ -78,6 +85,11 @@ pub const Server = struct {
+     eos: []const u32 = &.{},
+     think_close: []const u32 = &.{},
+     think_close_end: ?u32 = null,
++    think_warn: []const u32 = &.{}, // stage-1 soft wrap-up cue injected inside <think> before budget close
++    think_warn_pct: u32 = 60, // stage-1 cue percentage of thinking_budget (default 60%; 0 disables)
++    think_warn_max: u32 = 0, // optional absolute token cap for stage-1 cue (0 disables cap)
++    think_warn2: []const u32 = &.{}, // stage-2 final wrap-up cue injected inside <think> before budget close
++    think_warn2_pct: u32 = 85, // stage-2 cue percentage of thinking_budget (default 85%; 0 disables)
+     /// Template's empty system turn prefix (`<|im_start|>system\n<|im_end|>\n`), stripped when Folded Memory fires.
+     empty_system_prefix: []const u32 = &.{},
+     metrics: metrics.Metrics,
+@@ -187,10 +199,21 @@ pub const Server = struct {
+                 srv.think_close_end = end;
+             } else srv.info.thinking_budget = false;
+         } else if (text.tokenId(if (minimax) reply_text.mm_markers.close else "</think>")) |end| {
+-            const lead = try text.encode(a, "\n", false);
++            const wrap = envText("TF_THINK_WRAP", "");
++            const lead = try text.encode(a, if (wrap.len > 0) wrap else "\n", false);
+             const trail = try text.encode(a, "\n\n", false);
+             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
+             srv.think_close_end = end;
++            const warn = envText("TF_THINK_WARN", "\n\n(Check-in: I have used over half my thinking budget. Stay focused on the concrete solution without restarting dead-end paths, and work steadily toward a complete answer.)\n\n");
++            const warn2 = envText("TF_THINK_WARN2", "\n\n(Final wrap-up: my thinking budget is almost finished. Stop exploring alternatives now, lock in my final design/answer from the work above, and conclude thinking in the next few lines.)\n\n");
++            if (warn.len > 0) srv.think_warn = try text.encode(a, warn, false);
++            if (warn2.len > 0) srv.think_warn2 = try text.encode(a, warn2, false);
++            if (std.c.getenv("TF_THINK_WARN_PCT")) |v| srv.think_warn_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 60;
++            if (std.c.getenv("TF_THINK_WARN_MAX")) |v| srv.think_warn_max = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
++            if (std.c.getenv("TF_THINK_WARN2_PCT")) |v| srv.think_warn2_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 85;
++            if (config.thinking_budget > 0 and (srv.think_warn.len > 0 or srv.think_warn2.len > 0)) {
++                log.line("soft thinking landing: warn1 {d} tok at {d}%, warn2 {d} tok at {d}%, close {d} tok", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_warn2.len, srv.think_warn2_pct, srv.think_close.len });
++            }
+         }
+         // the header a memory prompt strips, encoded only where the engine serves learning
+         if (srv.info.folded_memory) srv.empty_system_prefix = text.encode(a, "<|im_start|>system\n<|im_end|>\n", false) catch &.{};

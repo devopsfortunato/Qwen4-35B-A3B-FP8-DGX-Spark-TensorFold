@@ -21,7 +21,7 @@ unset _line _key _value
 MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/Qwen4-35B-A3B-FP8}"
 MODEL_LABEL="${MODEL_LABEL:-Qwen4-35B-A3B-FP8}"
 MODEL_REPO="${MODEL_REPO:-Qwen/Qwen4-35B-A3B-FP8}"
-MODEL_REV="${MODEL_REV:-4d35041fcd017a5608bd83bb65388757919d029c}"
+MODEL_REV="${MODEL_REV:-96ea0a8503cae69ab63ba4710bce595e50d2998e}"
 MODEL_FETCH="${MODEL_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh when the folder is incomplete
 MODEL_MOUNT=/models/qwen4
 # BF16_NGRAM=1 (default): stream unquantized BF16 ngram_embedding PLE shards (128 shards from Qwen/Qwen4-35B-A3B,
@@ -56,7 +56,7 @@ BF16_NGRAM_SHARD11_RAW_SHA256='fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f6
 BF16_NGRAM_EXTRACTED11_NAME='model-ngram-bf16-11.safetensors'
 BF16_NGRAM_EXTRACTED11_SHA256='15c49a73ddea94af7d6e3b7ef0c343caddbbb25de974417b56a08634f04cbf4b'
 
-# Pinned SHA-256 hashes for Qwen/Qwen4-35B-A3B-FP8 @ 4d35041fcd017a5608bd83bb65388757919d029c (33 shards + tokenizers).
+# Pinned SHA-256 hashes for Qwen/Qwen4-35B-A3B-FP8 @ 96ea0a8503cae69ab63ba4710bce595e50d2998e (1207 MTP; 33 shards + tokenizers).
 TARGET_SHA256_MANIFEST='590b39795890b183ec2611a98426cb940769ab4ed0ec99d37c1483dc93250554  model-00001-of-00033.safetensors
 1b259768572b67f4d552398fd02d9392c6b97541473bcac720cdfd80357d8a0d  model-00002-of-00033.safetensors
 7232efe5ad1b509f5395b4161fb53de238432e35c72b0e97ff441ccac0840053  model-00003-of-00033.safetensors
@@ -87,9 +87,9 @@ eea002917b42fc5943672758014f188b0367834ae89e05c25703580045292891  model-00026-of
 90df3470c7652c5e9afd5a9b31df9dc249fd0d5e08314d50fde5f8bda69f81f5  model-00028-of-00033.safetensors
 fb4b395a1b844972323c5d23963643b5a014373f0ed5ebe0f958e6bfdd0900f5  model-00029-of-00033.safetensors
 056888b2ef57e7e69a7ca0af343189f766272c7984835fb486ba40edae4ffe92  model-00030-of-00033.safetensors
-6385e3652e9c88b27815a6691cbae6fec1050d811df4241acfd972b3f8a62b13  model-00031-of-00033.safetensors
-7ad456cde15e2595153a58985c5fc7adc7173f0d848b1b80d83d8cb65d4c82b7  model-00032-of-00033.safetensors
-bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c  model-00033-of-00033.safetensors
+24af2a2940a18bda08409d2be50d53778b8ddacc9d11d403b0a95441a05e6f8d  model-00031-of-00033.safetensors
+3673dc5c3af753b83c52a1e654b7c5fd2337f9d8d43b5d90b406050f73293c6e  model-00032-of-00033.safetensors
+59865f32c67e822cb00fec3e8ba42fc2c5e151618d2d912c725619882c13ff58  model-00033-of-00033.safetensors
 8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd  tiktoken.model
 acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e  tokenizer-compat/tokenizer.json'
 TARGET_META_SHA256_MANIFEST='fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f  config.json
@@ -134,26 +134,29 @@ SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 # Optional serving preset (sets defaults for CONTEXT, PARALLEL and PROMPT_CACHE_GIB; explicit env/CLI values still win):
-#   default : 1M x 4 streams, 12 GiB prompt cache (full native 1M window + 4-way concurrency)
-#   512k    : 512K x 4 streams, 36 GiB prompt cache (best multi-session concurrent TTFT; 22+ warm GDN checkpoints)
+#   default : 512K x 4 streams, 36 GiB prompt cache (fits RESERVE=8 on every Spark, VISION=1 compatible, 22+ warm GDN checkpoints)
+#   512k    : alias for default (512K x 4 streams, 36 GiB prompt cache)
+#   1m-3x   : 1M x 3 streams, 12 GiB prompt cache (full 1M window + 1207 MTP safe with RESERVE=8)
 #   1m-2x   : 1M x 2 streams, 36 GiB prompt cache (full 1M window + 36 GiB checkpoint cache for 1-2 sessions)
 PRESET="${PRESET:-default}"
 case "$PRESET" in
-  default) _preset_ctx=1048576; _preset_par=4; _preset_cache=12 ;;
-  512k)    _preset_ctx=524288;  _preset_par=4; _preset_cache=36 ;;
-  1m-2x)   _preset_ctx=1048576; _preset_par=2; _preset_cache=36 ;;
-  *)       _preset_ctx=1048576; _preset_par=4; _preset_cache=12 ;;
+  default|512k) _preset_ctx=524288;  _preset_par=4; _preset_cache=36 ;;
+  1m-3x)        _preset_ctx=1048576; _preset_par=3; _preset_cache=12 ;;
+  1m-2x)        _preset_ctx=1048576; _preset_par=2; _preset_cache=36 ;;
+  *)            _preset_ctx=524288;  _preset_par=4; _preset_cache=36 ;;
 esac
 CONTEXT="${CONTEXT:-$_preset_ctx}"
-# Highest safe parallel stream count on a 121 GiB Spark at CONTEXT=1048576 (FP8 KV: 4 x 13.64 GiB + 37.72 GiB model).
+# Default 4 concurrent streams at 512K (1207 MTP FP8 KV: 4 x 7.71 GiB + 38 GiB model + 36 GiB cache).
 PARALLEL="${PARALLEL:-$_preset_par}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 # DRAFTS=1 drafts with DRAFTER; 0 passes --no-drafts.
 DRAFTS="${DRAFTS:-1}"
-# DRAFTER=dflash2 (default): RadixArk/Qwen4-35B-A3B-Dflash2, fetched into DRAFTER_DIR by scripts/fetch.sh and SHA-256
-# checked, mounted read-only at /models/draft.
-DRAFTER="${DRAFTER:-dflash2}"
-[[ "$DRAFTER" == dflash2 ]] || { echo "DRAFTER is dflash2, not $DRAFTER" >&2; exit 1; }
+# DRAFTER=mtp (default): embedded 1207 MTP head inside Qwen/Qwen4-35B-A3B-FP8 @ 96ea0a8503ca (zero extra download,
+# omits --drafter, exports TF_FLASHNEXT_DRAFTS=4 and TF_FLASHNEXT_DRAFTS_GREEDY=4).
+# DRAFTER=dflash2 (opt-in fallback): RadixArk/Qwen4-35B-A3B-Dflash2, fetched into DRAFTER_DIR by scripts/fetch.sh
+# and SHA-256 checked, mounted read-only at /models/draft.
+DRAFTER="${DRAFTER:-mtp}"
+[[ "$DRAFTER" == mtp || "$DRAFTER" == dflash2 ]] || { echo "DRAFTER is mtp or dflash2, not $DRAFTER" >&2; exit 1; }
 DRAFTER_DIR="${DRAFTER_DIR:-$HOME/models/hf/Qwen4-35B-A3B-Dflash2}"
 DRAFTER_REPO="${DRAFTER_REPO:-RadixArk/Qwen4-35B-A3B-Dflash2}"
 DRAFTER_REV="${DRAFTER_REV:-cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7}"
@@ -161,12 +164,29 @@ DRAFTER_NAME="model.safetensors"
 DRAFTER_SHA256="${DRAFTER_SHA256:-50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d}"
 DRAFTER_META_SHA256_MANIFEST='62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f  config.json'
 DRAFTER_MOUNT=/models/draft
-DRAFTER_FETCH="${DRAFTER_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh drafter when the folder is incomplete
+DRAFTER_FETCH="${DRAFTER_FETCH:-1}"   # scripts/prepare.sh runs scripts/fetch.sh drafter only when DRAFTER=dflash2
+MTP=0; [[ "$DRAFTS" == 1 && "$DRAFTER" == mtp ]] && MTP=1
 DFLASH2=0; [[ "$DRAFTS" == 1 && "$DRAFTER" == dflash2 ]] && DFLASH2=1
+if [[ "$MTP" == 1 ]]; then
+  export TF_FLASHNEXT_DRAFTS="${TF_FLASHNEXT_DRAFTS:-4}"
+  export TF_FLASHNEXT_DRAFTS_GREEDY="${TF_FLASHNEXT_DRAFTS_GREEDY:-4}"
+fi
+# Opt-in hybrid CPU tail n-gram suffix-lookup speculation (patch 0021). Default 0 (optimal for 1207 MTP);
+# set SUFFIX_SPEC=1 when using DRAFTER=dflash2 on code-edit workloads.
+SUFFIX_SPEC="${SUFFIX_SPEC:-0}"
+if [[ "$SUFFIX_SPEC" == 1 ]]; then
+  export TF_QWEN4_SUFFIX_SPEC="${TF_QWEN4_SUFFIX_SPEC:-1}"
+fi
 
-# What loading takes of MemAvailable (measured on Spark: model 37.72 GiB with DFlash2; FP8 PLE n-gram table via pread).
+# What loading takes of MemAvailable (measured on Spark: ~38 GiB with embedded MTP, ~39 GiB with DFlash2; PLE via pread).
 if [[ "$DFLASH2" == 1 ]]; then WEIGHTS_GIB="${WEIGHTS_GIB:-39}"; else WEIGHTS_GIB="${WEIGHTS_GIB:-38}"; fi
-drafts_label() { if [[ "$DRAFTS" != 1 ]]; then echo off; elif [[ "$DRAFTER" == dflash2 ]]; then echo DFlash2; else echo "$DRAFTER"; fi; }
+drafts_label() {
+  if [[ "$DRAFTS" != 1 ]]; then echo off
+  elif [[ "$DRAFTER" == mtp ]]; then echo "MTP (1207, drafts=${TF_FLASHNEXT_DRAFTS:-4})"
+  elif [[ "$DRAFTER" == dflash2 ]]; then echo DFlash2
+  else echo "$DRAFTER"
+  fi
+}
 
 # VISION=0 by default (text-only).
 VISION="${VISION:-0}"
@@ -175,22 +195,32 @@ VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-}"
 VISION_IMAGE_TOKENS="${VISION_IMAGE_TOKENS:-}"
 
 THINKING="${THINKING:-1}"
-REASONING_EFFORT="${REASONING_EFFORT:-}"
-# Opt-in Pareto thinking governor (default 0: 100% identical uncapped v1.3.0 behavior).
-# Set THINKING_GOVERNOR=1 for verified Option 2 defaults (budget=8192, reserve=4096, loop-guard, tool-think-close).
+# Opt-in thinking governor (default 0: 100% uncapped parity).
+#   0    : uncapped default (zero governor flags)
+#   1    : Fixed 8192 Pareto (THINKING_BUDGET=8192, THINKING_RESERVE=4096, LOOP_GUARD=1, TOOL_THINK_CLOSE=1)
+#   auto : Smart 8K elastic (REASONING_EFFORT=auto, THINKING_RESERVE=4096, LOOP_GUARD=1, TOOL_THINK_CLOSE=1,
+#          plus TF_QWEN4_AUTO_THINK_LANDING=1, TF_QWEN4_ANSWER_TEMP=0.0, TF_QWEN4_ADAPTIVE_TIERS=8192,16384,24576)
 # Explicit overrides win, including THINKING_BUDGET="" or THINKING_RESERVE="" to uncap while keeping the rest.
 THINKING_GOVERNOR="${THINKING_GOVERNOR:-0}"
-if [[ "$THINKING_GOVERNOR" == 1 ]]; then
-  _gov_budget=8192; _gov_reserve=4096; _gov_loop=1; _gov_tool_close=1
-else
-  _gov_budget=""; _gov_reserve=""; _gov_loop=0; _gov_tool_close=0
-fi
+_gov_effort=""; _gov_budget=""; _gov_reserve=""; _gov_loop=0; _gov_tool_close=0
+case "$THINKING_GOVERNOR" in
+  1)
+    _gov_budget=8192; _gov_reserve=4096; _gov_loop=1; _gov_tool_close=1
+    ;;
+  auto)
+    _gov_effort=auto; _gov_reserve=4096; _gov_loop=1; _gov_tool_close=1
+    export TF_QWEN4_AUTO_THINK_LANDING="${TF_QWEN4_AUTO_THINK_LANDING:-1}"
+    export TF_QWEN4_ANSWER_TEMP="${TF_QWEN4_ANSWER_TEMP:-0.0}"
+    export TF_QWEN4_ADAPTIVE_TIERS="${TF_QWEN4_ADAPTIVE_TIERS:-8192,16384,24576}"
+    ;;
+esac
+REASONING_EFFORT="${REASONING_EFFORT-$_gov_effort}"
 THINKING_BUDGET="${THINKING_BUDGET-$_gov_budget}"
 THINKING_RESERVE="${THINKING_RESERVE-$_gov_reserve}"
 LOOP_GUARD="${LOOP_GUARD:-$_gov_loop}"
 TOOL_THINK_CLOSE="${TOOL_THINK_CLOSE:-$_gov_tool_close}"
-unset _gov_budget _gov_reserve _gov_loop _gov_tool_close
-# Default 12 GiB prompt cache cap (~900k FP8 tokens) for 1M x 4, or 36 GiB under PRESET=512k / PRESET=1m-2x, plus
+unset _gov_effort _gov_budget _gov_reserve _gov_loop _gov_tool_close
+# Default 36 GiB prompt cache cap under PRESET=default/512k and 1m-2x, or 12 GiB under PRESET=1m-3x, plus
 # 8 GiB OS reserve keeps weights + lanes + cache comfortably inside a 121.6 GiB Spark. Override via PROMPT_CACHE_GIB.
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-$_preset_cache}"
 unset _preset_ctx _preset_par _preset_cache
@@ -207,23 +237,31 @@ export TF_FLASHNEXT_WARM_AHEAD="${TF_FLASHNEXT_WARM_AHEAD:-1}"
 KV_DTYPE="${KV_DTYPE:-fp8}"
 
 # One stream's cache at a CONTEXT-token window (10 full attention layers x 2 KV heads x 256 head_dim + QSA indexer
-# + 30 linear states + 9 PLE tails; excludes DFlash2's fixed 2,048-position sliding window ring).
+# + 30 linear states + 9 PLE tails; plus 1 extra attention layer + draft buffers when embedded 1207 MTP is active).
 # Exact target KV bytes from the engine:
-#   fp8 : 13,760 B/pos (10,560 K+V + 2,560 ikc + 640 pooled) + 64,536,576 B fixed = 13.50 GiB at 1M
-#   bf16: 23,680 B/pos (20,480 K+V + 2,560 ikc + 640 pooled) + 64,536,576 B fixed = 23.19 GiB at 1M
+#   dflash2 / no-drafts:
+#     fp8 : 13,760 B/pos (10,560 K+V + 2,560 ikc + 640 pooled) + 64,536,576 B fixed = 13.50 GiB at 1M, 6.78 GiB at 512K
+#     bf16: 23,680 B/pos (20,480 K+V + 2,560 ikc + 640 pooled) + 64,536,576 B fixed = 23.19 GiB at 1M, 11.63 GiB at 512K
+#   embedded 1207 MTP (+1 attention layer: +1,376 B/pos fp8 / +2,368 B/pos bf16 + ~278 MiB fixed draft buffers):
+#     fp8 : 15,136 B/pos + 342,695,936 B fixed = 15.10 GiB at 1M, 7.71 GiB at 512K
+#     bf16: 26,048 B/pos + 342,695,936 B fixed = 25.75 GiB at 1M, 13.04 GiB at 512K
 kv_gib() {
-  local ctx=${1:-$CONTEXT} kv=${2:-$KV_DTYPE} per=23680 fixed=64536576
-  [[ "$kv" == fp8 ]] && per=13760
+  local ctx=${1:-$CONTEXT} kv=${2:-$KV_DTYPE} mtp=${3:-$MTP} per=23680 fixed=64536576
+  if [[ "$mtp" == 1 ]]; then
+    fixed=342695936
+    if [[ "$kv" == fp8 ]]; then per=15136; else per=26048; fi
+  else
+    [[ "$kv" == fp8 ]] && per=13760
+  fi
   [[ "$ctx" =~ ^[0-9]+$ ]] || ctx=$CONTEXT
   echo $(( (per * ctx + fixed + 1073741823) / 1073741824 ))
 }
 # MemAvailable a start needs: weights, every stream's window, scratch slack and the floor.
-# Note: w=39 and rounded kv_gib=14 already carry +2.7 GiB over measured 92.28 GiB (37.72 + 4 x 13.64).
 mem_need_gib() {
-  local ctx=${1:-$CONTEXT} par=${2:-$PARALLEL} kv=${3:-$KV_DTYPE} d2=${4:-$DFLASH2}
+  local ctx=${1:-$CONTEXT} par=${2:-$PARALLEL} kv=${3:-$KV_DTYPE} d2=${4:-$DFLASH2} mtp=${5:-$MTP}
   local w=38; [[ "$d2" == 1 ]] && w=39
   [[ "$par" =~ ^[0-9]+$ ]] || par=$PARALLEL
-  echo $(( w + par * $(kv_gib "$ctx" "$kv") + 2 + MEM_FLOOR_GIB ))
+  echo $(( w + par * $(kv_gib "$ctx" "$kv" "$mtp") + 2 + MEM_FLOOR_GIB ))
 }
 MEM_NEED_GIB="${MEM_NEED_GIB:-}"
 MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"

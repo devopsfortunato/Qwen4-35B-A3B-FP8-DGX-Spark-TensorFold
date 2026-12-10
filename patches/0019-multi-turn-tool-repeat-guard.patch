@@ -1,0 +1,240 @@
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 61a3122a..1fea43b3 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -15,6 +15,7 @@ const ids = @import("ids.zig");
+ const clock = @import("clock.zig");
+ const wait = @import("wait_reason.zig");
+ const refusals = @import("refusals.zig");
++const repeat_guard = @import("repeat_guard.zig");
+ const server_mod = @import("server.zig");
+ const Server = server_mod.Server;
+ const Mailbox = @import("mailbox.zig").Mailbox;
+@@ -251,8 +252,9 @@ pub const Prepared = struct {
+ };
+ 
+ /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+-pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepared {
++pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Prepared {
+     const a = cx.a;
++    var input = input_in;
+     const io = srv.io;
+     const received = nowNs(io);
+     const f = input.fields;
+@@ -276,6 +278,16 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+     cx.clear_thinking = fields_mod.flag(f, "clear_thinking");
+     cx.template_fields = f;
+     try srv.admitToolChoice(cx, f, input.tools.len > 0); // before the prompt renders: nothing to undo
++    // Multi-turn tool repeat guard (gated by --loop-guard; 100% no-op in default mode).
++    var repeated: u32 = 0;
++    if (srv.config.loop_guard and !background and input.prompt == null) {
++        const min = repeat_guard.setting("TF_REPEAT_GUARD", 3);
++        if (min > 0) if (try repeat_guard.check(a, input.messages, min)) |hit| {
++            input.messages = hit.messages;
++            repeated = repeat_guard.setting("TF_REPEAT_GUARD_BUDGET", 1024);
++            log.line("repeat guard: the last {d} tool step(s) repeated {d} times; note added, thinking budget {d}", .{ hit.period, hit.repeats, repeated });
++        };
++    }
+     const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
+     if (gone.check()) return error.Cancelled;
+     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
+@@ -342,7 +354,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+     errdefer srv.release(false, request);
+     if (reasoning) {
+         const budget_field = f.get("thinking_budget");
+-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        var budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        if (repeated > 0 and srv.info.capability(.thinking_budget)) budget = if (budget > 0) @min(budget, @as(i64, repeated)) else repeated;
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+diff --git a/zig/src/server/repeat_guard.zig b/zig/src/server/repeat_guard.zig
+new file mode 100644
+index 00000000..092e8090
+--- /dev/null
++++ b/zig/src/server/repeat_guard.zig
+@@ -0,0 +1,172 @@
++//! Multi-turn tool repeat guard: when the trailing steps of a conversation repeat the same tool call(s)
++//! with identical tool result(s) `min` times (period 1..3), append a concise server note on the final
++//! tool result and let chat.zig cap that turn's thinking budget. Gated by `--loop-guard` in chat.zig.
++//! TF_REPEAT_GUARD: repeats that trigger it (default 3; 0: off).
++//! TF_REPEAT_GUARD_BUDGET: thinking budget cap on the triggered turn (default 1024).
++const std = @import("std");
++const json = @import("json");
++const Value = json.Value;
++const Allocator = std.mem.Allocator;
++
++pub const Hit = struct { messages: Value, repeats: usize, period: usize };
++
++pub fn setting(name: [*:0]const u8, default: u32) u32 {
++    const v = std.c.getenv(name) orelse return default;
++    return std.fmt.parseInt(u32, std.mem.span(v), 10) catch default;
++}
++
++const Step = struct { call: Value, from: usize, to: usize }; // messages[from] calls; messages[from + 1 .. to] are its results
++
++fn isRole(m: Value, role: []const u8) bool {
++    const r = m.strField("role") orelse return false;
++    return std.mem.eql(u8, r, role);
++}
++
++fn sameCalls(x: Value, y: Value) bool {
++    const a = (x.get("tool_calls") orelse return false).items() orelse return false;
++    const b = (y.get("tool_calls") orelse return false).items() orelse return false;
++    if (a.len != b.len or a.len == 0) return false;
++    for (a, b) |p, q| {
++        const f = p.get("function") orelse return false;
++        const g = q.get("function") orelse return false;
++        if (!json.equal(f.get("name") orelse .null, g.get("name") orelse .null)) return false;
++        if (!json.equal(f.get("arguments") orelse .null, g.get("arguments") orelse .null)) return false;
++    }
++    return true;
++}
++
++fn sameStep(msgs: []const Value, x: Step, y: Step) bool {
++    if (x.to - x.from != y.to - y.from or !sameCalls(x.call, y.call)) return false;
++    for (msgs[x.from + 1 .. x.to], msgs[y.from + 1 .. y.to]) |p, q|
++        if (!json.equal(p.get("content") orelse .null, q.get("content") orelse .null)) return false;
++    return true;
++}
++
++/// Return a shallow-copied messages array with a `[server note]` on the final tool result when the last steps
++/// repeat identically `min` times (period 1..3); otherwise null. Never mutates `messages`.
++pub fn check(a: Allocator, messages: Value, min: u32) Allocator.Error!?Hit {
++    const msgs = messages.items() orelse return null;
++    if (min < 2 or msgs.len < 2 * min or !isRole(msgs[msgs.len - 1], "tool")) return null;
++    // Trailing steps, newest first, bounded to the recent tail.
++    var steps: [96]Step = undefined;
++    var n: usize = 0;
++    var end = msgs.len;
++    while (n < steps.len and end > 0) {
++        var at = end;
++        while (at > 0 and isRole(msgs[at - 1], "tool")) at -= 1;
++        if (at == end or at == 0 or !isRole(msgs[at - 1], "assistant") or msgs[at - 1].get("tool_calls") == null) break;
++        steps[n] = .{ .call = msgs[at - 1], .from = at - 1, .to = end };
++        n += 1;
++        end = at - 1;
++    }
++    var period: usize = 1;
++    while (period <= 3) : (period += 1) {
++        if (n < period * min) continue;
++        var same: usize = period; // steps, newest first, that equal the step one period before them
++        while (same < n and sameStep(msgs, steps[same], steps[same - period])) same += 1;
++        const repeats = same / period;
++        if (repeats < min) continue;
++        const last = msgs[msgs.len - 1];
++        if (last != .object) return null;
++        const note = if (period == 1)
++            try std.fmt.allocPrint(a, "[server note] This exact tool call has now been made {d} times in a row and returned the same result every time. Making it again will not change anything. Take a different action, or say what is blocking you.", .{repeats})
++        else
++            try std.fmt.allocPrint(a, "[server note] The same sequence of {d} tool calls has now been repeated {d} times with the same results every time. Repeating it again will not change anything. Take a different action, or say what is blocking you.", .{ period, repeats });
++        const content = last.get("content") orelse Value.null;
++        const noted: Value = switch (content) {
++            .string => |s| .{ .string = if (s.len > 0) try std.mem.concat(a, u8, &.{ s, "\n\n", note }) else note },
++            .array => |parts| blk: {
++                const part = try json.newObject(a);
++                try part.put(a, "type", .{ .string = "text" });
++                try part.put(a, "text", .{ .string = note });
++                const out = try a.alloc(Value, parts.len + 1);
++                @memcpy(out[0..parts.len], parts);
++                out[parts.len] = .{ .object = part };
++                break :blk .{ .array = out };
++            },
++            else => .{ .string = note },
++        };
++        const copy = try json.copyObject(a, last.object);
++        try copy.put(a, "content", noted);
++        const out = try a.dupe(Value, msgs);
++        out[out.len - 1] = .{ .object = copy };
++        return .{ .messages = .{ .array = out }, .repeats = repeats, .period = period };
++    }
++    return null;
++}
++
++test "repeat guard: detects period 1 and period 2 identical tool cycles and ignores pagination" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    // 1. Period 1 repeated 3x -> triggers, original messages unmutated
++    const p1_src =
++        \\[
++        \\  {"role":"user","content":"check status"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"c1","content":"ENOENT"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"c2","content":"ENOENT"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"c3","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"c3","content":"ENOENT"}
++        \\]
++    ;
++    const p1 = (try json.parse(a, p1_src)).ok;
++    const h1 = (try check(a, p1, 3)).?;
++    try std.testing.expectEqual(@as(usize, 1), h1.period);
++    try std.testing.expectEqual(@as(usize, 3), h1.repeats);
++    const last_new = h1.messages.array[h1.messages.array.len - 1].strField("content").?;
++    try std.testing.expect(std.mem.indexOf(u8, last_new, "[server note]") != null);
++    try std.testing.expectEqualStrings("ENOENT", p1.array[p1.array.len - 1].strField("content").?);
++
++    // 2. Period 2 repeated 3x -> triggers with period=2
++    const p2_src =
++        \\[
++        \\  {"role":"user","content":"loop"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"ls","arguments":"{}"}}]},
++        \\  {"role":"tool","tool_call_id":"1","content":"a"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"cat","arguments":"{\"f\":\"a\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"2","content":"empty"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"ls","arguments":"{}"}}]},
++        \\  {"role":"tool","tool_call_id":"3","content":"a"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"4","type":"function","function":{"name":"cat","arguments":"{\"f\":\"a\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"4","content":"empty"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"5","type":"function","function":{"name":"ls","arguments":"{}"}}]},
++        \\  {"role":"tool","tool_call_id":"5","content":"a"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"6","type":"function","function":{"name":"cat","arguments":"{\"f\":\"a\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"6","content":"empty"}
++        \\]
++    ;
++    const h2 = (try check(a, (try json.parse(a, p2_src)).ok, 3)).?;
++    try std.testing.expectEqual(@as(usize, 2), h2.period);
++    try std.testing.expectEqual(@as(usize, 3), h2.repeats);
++
++    // 3. Pagination (same tool call 4x, changing next_page_token result) -> MUST NOT trigger
++    const page_src =
++        \\[
++        \\  {"role":"user","content":"list all"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"list_items","arguments":"{}"}}]},
++        \\  {"role":"tool","tool_call_id":"1","content":"{\"items\":[1],\"next_page_token\":\"p2\"}"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"list_items","arguments":"{}"}}]},
++        \\  {"role":"tool","tool_call_id":"2","content":"{\"items\":[2],\"next_page_token\":\"p3\"}"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"3","type":"function","function":{"name":"list_items","arguments":"{}"}}]},
++        \\  {"role":"tool","tool_call_id":"3","content":"{\"items\":[3],\"next_page_token\":\"p4\"}"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"4","type":"function","function":{"name":"list_items","arguments":"{}"}}]},
++        \\  {"role":"tool","tool_call_id":"4","content":"{\"items\":[4],\"next_page_token\":null}"}
++        \\]
++    ;
++    try std.testing.expect((try check(a, (try json.parse(a, page_src)).ok, 3)) == null);
++
++    // 4. Only 2 identical repeats (< min=3) -> MUST NOT trigger
++    const two_src =
++        \\[
++        \\  {"role":"user","content":"check"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"1","content":"ENOENT"},
++        \\  {"role":"assistant","content":"","tool_calls":[{"id":"2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},
++        \\  {"role":"tool","tool_call_id":"2","content":"ENOENT"}
++        \\]
++    ;
++    try std.testing.expect((try check(a, (try json.parse(a, two_src)).ok, 3)) == null);
++}
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index cc3d0a05..329fb1fc 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -216,6 +216,7 @@ test {
+     _ = @import("deepseek_reply_test.zig");
+     _ = @import("thinking_reserve_test.zig");
+     _ = @import("loop_stop_test.zig");
++    _ = @import("repeat_guard.zig");
+     _ = @import("late_system_test.zig");
+     _ = @import("tool_prose_code_http_test.zig");
+     _ = @import("compact.zig");

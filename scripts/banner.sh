@@ -10,6 +10,6 @@ banner() {
   ╚██████╔╝╚███╔███╔╝███████╗██║ ╚████║     ██║
    ╚══▀▀═╝  ╚══╝╚══╝ ╚══════╝╚═╝  ╚═══╝     ╚═╝
 ART
-  printf '%s  35B-A3B-FP8 · 1M context · DFlash2 · TensorFold · one DGX Spark%s\n' "$d" "$r"
+  printf '%s  35B-A3B-FP8 · 1M context · 1207 MTP · TensorFold · one DGX Spark%s\n' "$d" "$r"
   printf '%s  M I A   A I   L A B%s\n' "$m" "$r"
 }

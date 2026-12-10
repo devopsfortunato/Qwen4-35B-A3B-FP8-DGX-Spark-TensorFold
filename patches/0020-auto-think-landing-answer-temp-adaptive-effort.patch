@@ -1,0 +1,1026 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 0ad799f7..65e7b2a8 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -36,6 +36,7 @@ pub const Structure = @import("engine_request_controls.zig").Structure;
+ 
+ pub const grammar = lanes.grammar;
+ pub const pocket_usage = lanes.pocket_usage;
++pub const AdaptiveThink = @import("engine_request.zig").AdaptiveThink;
+ pub const Request = @import("engine_request.zig").Request;
+ pub const Stop = @import("engine_request.zig").Stop;
+ 
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+index 97d52185..182263e6 100644
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -7,6 +7,7 @@ const Image = lanes.stream.Image;
+ const Audio = lanes.stream.Audio;
+ const Sampling = lanes.Sampling;
+ const Penalties = lanes.Penalties;
++pub const AdaptiveThink = lanes.stream.AdaptiveThink;
+ 
+ /// The request's stop strings, checked on the engine's thread after each committed token (the server decodes the tail).
+ pub const Stop = struct {
+@@ -50,12 +51,16 @@ pub const Request = struct {
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: ?u32 = null,
++    /// Optional `<think>` token ID to restore base_temp if a second think block opens.
++    think_reopen: ?u32 = null,
+     /// Stage-1 wrap-up note written once inside the open think block at ``think_warn_at`` tokens (0 or empty: off).
+     think_warn: []const u32 = &.{},
+     think_warn_at: u32 = 0,
+     /// Stage-2 wrap-up note written once inside the open think block at ``think_warn2_at`` tokens (0 or empty: off).
+     think_warn2: []const u32 = &.{},
+     think_warn2_at: u32 = 0,
++    /// Opt-in in-stream elastic thinking budget (`--reasoning-effort auto`, `reasoning_effort="auto"`, or `TF_QWEN4_ADAPTIVE_EFFORT=1`).
++    adaptive_think: AdaptiveThink = .{},
+     /// Reply tokens after ``think_end`` at most, within ``max_tokens`` (0: ``max_tokens`` alone; Info.answer_limit).
+     answer_max: u32 = 0,
+     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index e1dcd8a1..02b0cc68 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -111,10 +111,12 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .think_budget = r.think_budget,
+         .think_close = r.think_close,
+         .think_end = if (r.think_end) |t| t else -1,
++        .think_reopen = if (r.think_reopen) |t| t else -1,
+         .think_warn = r.think_warn,
+         .think_warn_at = r.think_warn_at,
+         .think_warn2 = r.think_warn2,
+         .think_warn2_at = r.think_warn2_at,
++        .adaptive_think = r.adaptive_think,
+         .answer_max = r.answer_max,
+         .logprobs = r.logprobs,
+         .prompt_logprobs = r.prompt_logprobs,
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 29a8851a..efeb0fe6 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -285,6 +285,7 @@ pub const Engine = struct {
+                 e.accepted += kept;
+                 s.drafted += rows - 1;
+                 s.accepted += kept;
++                observePlanDraft(s, p.kind, rows - 1, kept);
+                 // the proposal's own rows: the grammar's drafts after them are neither the proposer's nor the head's
+                 const own_end = if (p.grammar_from > 0) p.grammar_from else rows;
+                 var own_kept: usize = 0;
+@@ -340,6 +341,7 @@ pub const Engine = struct {
+             try t.commit(.{ .stream = s, .drafted = p.kind == .head, .rows = @intCast(rows), .parents = if (chain) null else parents, .path = path, .bonus = sampled[path[path.len - 1]] });
+         };
+         if (e.cfg.root_copies) s.root_copy_miss = p.kind == .copy and path.len < rows;
++        _ = s.maybePromoteThink(committed.items);
+         const budget_cut = s.thinkCut(committed.items);
+         const loop_cut = sm.loopCut(s, committed.items);
+         const loop_wins = if (loop_cut) |c| budget_cut == null or c < budget_cut.? else false;
+@@ -539,3 +541,37 @@ pub const Engine = struct {
+         e.backend.release(s);
+     }
+ };
++
++/// Update adaptive effort acceptance EMA only on DFlash2 head rounds (`p.kind == .head` and not suffix-proposed),
++/// ignoring suffix-lookup `.copy` / CPU-suffix and other non-head proposal kinds.
++pub fn observePlanDraft(s: *Stream, kind: win.Kind, proposed: usize, kept: usize) void {
++    if (kind == .head and !s.last_draft_from_suffix) s.observeDraftRound(true, proposed, kept);
++}
++
++test "adaptive effort: observePlanDraft ignores suffix .copy and CPU-suffix rounds, tracks DFlash2 .head only" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{
++        .id = "qwen4-copy-guard",
++        .prompt = &.{1},
++        .max_new = 32768,
++        .think_budget = 4096,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++        .adaptive_think = .{ .tiers = .{ 4096, 8192, 16384, 24576 }, .tier_count = 4 },
++    });
++    defer s.deinit(gpa);
++    for (0..6) |_| observePlanDraft(&s, .copy, 15, 3);
++    for (0..4) |_| observePlanDraft(&s, .fill, 12, 1);
++    s.last_draft_from_suffix = true;
++    for (0..4) |_| observePlanDraft(&s, .head, 7, 1);
++    try std.testing.expectEqual(@as(u32, 0), s.adapt_acc_rounds);
++    try std.testing.expectApproxEqAbs(@as(f32, 1.0), s.adapt_acc_ema, 1e-6);
++    s.last_draft_from_suffix = false;
++    observePlanDraft(&s, .head, 7, 5);
++    try std.testing.expectEqual(@as(u32, 1), s.adapt_acc_rounds);
++    const want: f32 = 5.0 / 7.0;
++    try std.testing.expectApproxEqAbs(want, s.adapt_acc_ema, 1e-6);
++    for (0..6) |_| observePlanDraft(&s, .copy, 15, 1);
++    try std.testing.expectEqual(@as(u32, 1), s.adapt_acc_rounds);
++    try std.testing.expectApproxEqAbs(want, s.adapt_acc_ema, 1e-6);
++}
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 6d0415a4..f4339621 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -126,6 +126,20 @@ pub const Image = struct {
+ /// One audio clip of a prompt: 16 kHz mono samples for the `tokens` placeholder rows from `at`; `hash` keys the cache.
+ pub const Audio = struct { samples: []const f32, at: u32, tokens: u32, hash: u64 = 0 };
+ 
++/// In-stream elastic thinking budget ladder (`--reasoning-effort auto`, `reasoning_effort="auto"`, or `TF_QWEN4_ADAPTIVE_EFFORT=1`).
++pub const AdaptiveThink = struct {
++    pub const max_tiers = 4;
++    tiers: [max_tiers]u32 = @splat(0),
++    tier_count: u8 = 0,
++    warn1_pct: u32 = 60,
++    warn1_max: u32 = 32768,
++    warn2_pct: u32 = 85,
++    conf_thr: f32 = 0.38,
++    nll_thr: f32 = 0.70,
++    cue_thr: u16 = 2,
++    cues: []const u32 = &.{},
++};
++
+ pub const Spec = struct {
+     id: []const u8,
+     prompt: []const u32,
+@@ -144,12 +158,15 @@ pub const Spec = struct {
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: i64 = -1,
++    think_reopen: i64 = -1, // optional `<think>` token ID to restore base_temp if a second think block opens
+     think_warn: []const u32 = &.{}, // stage-1 wrap-up note written once inside the open block at `think_warn_at`
+     think_warn_at: u32 = 0,
+     think_warn2: []const u32 = &.{}, // stage-2 wrap-up note written once inside the open block at `think_warn2_at`
+     think_warn2_at: u32 = 0,
++    adaptive_think: AdaptiveThink = .{},
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
++    answer_temp: ?f64 = null, // optional test/override for TF_QWEN4_ANSWER_TEMP (null reads env; unset = disabled)
+     loop_guard: bool = false,
+     loop_stop: bool = false, // with loop_guard: finish where it fires instead of forcing the close
+     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
+@@ -188,15 +205,29 @@ pub const Stream = struct {
+     think_budget: u32,
+     think_close: []const u32,
+     think_end: i64,
++    think_reopen: i64 = -1,
+     think_warn: []const u32 = &.{},
+     think_warn_at: u32 = 0,
+     think_warn2: []const u32 = &.{},
+     think_warn2_at: u32 = 0,
++    adaptive_think: AdaptiveThink = .{},
++    adapt_tier: u8 = 0,
++    adapt_promotions: u8 = 0,
++    adapt_acc_ema: f32 = 1.0,
++    adapt_acc_rounds: u32 = 0,
++    adapt_nll_ema: f32 = 0.0,
++    adapt_nll_tokens: u32 = 0,
++    adapt_cue_ring: [256]u8 = @splat(0),
++    adapt_cue_pos: u8 = 0,
++    adapt_cue_count: u16 = 0,
++    last_draft_from_suffix: bool = false,
+     warned: bool = false, // stage-1 warning written
+     warned2: bool = false, // stage-2 warning written: the next cut is the budget's close
+     think_open: bool,
+     answer_max: u32,
+     answer_from: ?usize = null, // emitted() index after the first `think_end`: the answer starts there
++    answer_temp: ?f64 = null, // opt-in TF_QWEN4_ANSWER_TEMP: temperature once thinking closes (null = off)
++    base_temp: f64 = 0.0, // original sampling temperature (restored if a second think block opens)
+     think_seen: bool = false, // the think block's length is in srpt's estimate of how long reasoning runs
+     loop_guard: bool,
+     loop_stop: bool = false,
+@@ -281,7 +312,26 @@ pub const Stream = struct {
+     draft_chances: std.ArrayList(f64) = .empty, // last full head prices, retained through zero-row rounds
+     draft_chances_cut: ?usize = null, // first chance a cut left unknown (null: measured); a chances hook marks it
+     copy_width: ?u32 = null,
++    /// Parse `TF_QWEN4_ANSWER_TEMP=<f32>`: finite non-negative temperature after `</think>` closes; null disables.
++    pub fn parseAnswerTemp(raw: ?[]const u8) ?f64 {
++        const text = raw orelse return null;
++        const trimmed = std.mem.trim(u8, text, " \t\r\n");
++        if (trimmed.len == 0) return null;
++        const v = std.fmt.parseFloat(f64, trimmed) catch return null;
++        if (!std.math.isFinite(v) or v < 0.0) return null;
++        return v;
++    }
++
++    fn answerTempEnv() ?f64 {
++        return parseAnswerTemp(if (std.c.getenv("TF_QWEN4_ANSWER_TEMP")) |v| std.mem.span(v) else null);
++    }
++
+     pub fn init(gpa: Allocator, spec: Spec) !Stream {
++        const configured_at = spec.answer_temp orelse answerTempEnv();
++        const active_at: ?f64 = if (configured_at) |at|
++            if (spec.think_end >= 0 and spec.sampling != null and spec.sampling.?.temperature > at) at else null
++        else
++            null;
+         var s: Stream = .{
+             .id = spec.id,
+             .prompt_len = spec.prompt.len,
+@@ -300,12 +350,16 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
++            .think_reopen = spec.think_reopen,
+             .think_warn = spec.think_warn,
+             .think_warn_at = spec.think_warn_at,
+             .think_warn2 = spec.think_warn2,
+             .think_warn2_at = spec.think_warn2_at,
++            .adaptive_think = spec.adaptive_think,
+             .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
+             .answer_max = spec.answer_max,
++            .answer_temp = active_at,
++            .base_temp = if (spec.sampling) |smp| smp.temperature else 0.0,
+             .loop_guard = spec.loop_guard,
+             .loop_stop = spec.loop_stop,
+             .chunks = spec.chunks,
+@@ -450,6 +504,97 @@ pub const Stream = struct {
+         return s.think_budget;
+     }
+ 
++    fn isAdaptiveCue(cues: []const u32, token: u32) bool {
++        for (cues) |c| if (c == token) return true;
++        return false;
++    }
++
++    /// Unique-token ratio over the last up to 128 emitted tokens: guards against promoting repetitive filler.
++    fn recentDiversity(emitted_toks: []const u32) f32 {
++        const n = @min(emitted_toks.len, 128);
++        if (n < 32) return 1.0;
++        const tail = emitted_toks[emitted_toks.len - n ..];
++        var uniq: usize = 0;
++        for (tail, 0..) |tok, i| {
++            var seen = false;
++            for (tail[0..i]) |prev| {
++                if (prev == tok) {
++                    seen = true;
++                    break;
++                }
++            }
++            if (!seen) uniq += 1;
++        }
++        return @as(f32, @floatFromInt(uniq)) / @as(f32, @floatFromInt(n));
++    }
++
++    /// Observe speculative draft acceptance on CPU (zero extra GPU work) while thinking is open.
++    /// Only DFlash2 head rounds (`from_head == true`) update the acceptance EMA; suffix-lookup
++    /// spans are ignored so they never contaminate model uncertainty estimation.
++    pub fn observeDraftRound(s: *Stream, from_head: bool, proposed: usize, kept: usize) void {
++        if (s.adaptive_think.tier_count <= 1 or !from_head or !s.think_open or proposed == 0) return;
++        const rate: f32 = @as(f32, @floatFromInt(@min(kept, proposed))) / @as(f32, @floatFromInt(proposed));
++        s.adapt_acc_ema = if (s.adapt_acc_rounds == 0) rate else 0.75 * s.adapt_acc_ema + 0.25 * rate;
++        s.adapt_acc_rounds +|= 1;
++    }
++
++    /// Right before stage-1 warn1 (or budget cut if warn1 is unset), promote to the next thinking tier in-place
++    /// when live uncertainty/backtracking signals show active hard reasoning â€” zero KV cache break, zero retry.
++    pub fn maybePromoteThink(s: *Stream, tokens: []const u32) bool {
++        if (!s.budgetActive() or s.adaptive_think.tier_count <= 1) return false;
++        if (s.adapt_tier + 1 >= s.adaptive_think.tier_count) return false;
++        if (s.think_warn.len > 0) {
++            if (!s.warnDue()) return false;
++        } else if (s.warned) {
++            return false;
++        }
++        const cut = s.cutAt();
++        const done = s.emitted().len;
++        var reaches = false;
++        var extra_cues: u16 = 0;
++        for (tokens, 0..) |t, i| {
++            if (done + i + 1 >= cut) {
++                reaches = true;
++                break;
++            }
++            if (@as(i64, t) == s.think_end) return false;
++            if (isAdaptiveCue(s.adaptive_think.cues, t)) extra_cues +|= 1;
++        }
++        if (!reaches) return false;
++        // Refuse promotion on loops or low-diversity repetitive filler.
++        if (s.loop_period != null or recentDiversity(s.emitted()) < 0.25) return false;
++        const low_acc = s.adapt_acc_rounds >= 4 and s.adapt_acc_ema < s.adaptive_think.conf_thr;
++        const high_nll = s.adapt_nll_tokens >= 16 and s.adapt_nll_ema > s.adaptive_think.nll_thr;
++        const cue_hits = s.adapt_cue_count +| extra_cues;
++        const high_cues = s.adaptive_think.cue_thr > 0 and cue_hits >= s.adaptive_think.cue_thr;
++        if (!low_acc and !high_nll and !high_cues) return false;
++        const old_tier = s.adapt_tier;
++        const old_budget = s.think_budget;
++        s.adapt_tier += 1;
++        s.adapt_promotions += 1;
++        const nb = s.adaptive_think.tiers[s.adapt_tier];
++        s.think_budget = nb;
++        var w1_end: u64 = 0;
++        if (s.think_warn.len > 0 and s.adaptive_think.warn1_pct > 0 and s.adaptive_think.warn1_pct < 100) {
++            const pct: u64 = @as(u64, nb) * s.adaptive_think.warn1_pct / 100;
++            const w1: u64 = if (s.adaptive_think.warn1_max > 0) @min(pct, @as(u64, s.adaptive_think.warn1_max)) else pct;
++            if (w1 > 0 and w1 + s.think_warn.len < nb) {
++                s.think_warn_at = @intCast(w1);
++                w1_end = w1 + s.think_warn.len;
++            } else {
++                s.think_warn_at = 0;
++            }
++        }
++        if (s.think_warn2.len > 0 and s.adaptive_think.warn2_pct > 0 and s.adaptive_think.warn2_pct < 100) {
++            const w2: u64 = @as(u64, nb) * s.adaptive_think.warn2_pct / 100;
++            s.think_warn2_at = if (w2 > w1_end and w2 + s.think_warn2.len < nb) @intCast(w2) else 0;
++        }
++        if (!@import("builtin").is_test) {
++            std.log.info("adaptive_effort: promoted tier {d}->{d} (budget {d}->{d}, acc_ema={d:.2}, cues={d}, nll_ema={d:.2})", .{ old_tier, s.adapt_tier, old_budget, nb, s.adapt_acc_ema, cue_hits, s.adapt_nll_ema });
++        }
++        return true;
++    }
++
+     /// The index the thinking budget replaces with the next forced write's first token, or null if the block closed first.
+     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
+         if (!s.budgetActive()) return null;
+@@ -577,10 +722,30 @@ pub const Stream = struct {
+             }
+             s.context.appendAssumeCapacity(t);
+             if (rows.len > 0) s.rows.appendAssumeCapacity(rows[i]);
++            if (s.think_open and s.adaptive_think.tier_count > 1) {
++                const hit: u8 = if (isAdaptiveCue(s.adaptive_think.cues, t)) 1 else 0;
++                const prev = s.adapt_cue_ring[s.adapt_cue_pos];
++                s.adapt_cue_ring[s.adapt_cue_pos] = hit;
++                s.adapt_cue_pos +%= 1;
++                s.adapt_cue_count = s.adapt_cue_count + hit - prev;
++                if (rows.len > 0 and std.math.isFinite(rows[i].logprob)) {
++                    const nll: f32 = @max(@as(f32, 0.0), -rows[i].logprob);
++                    s.adapt_nll_ema = if (s.adapt_nll_tokens == 0) nll else 0.85 * s.adapt_nll_ema + 0.15 * nll;
++                    s.adapt_nll_tokens +|= 1;
++                }
++            }
+             landed += 1;
++            if (s.think_reopen >= 0 and @as(i64, t) == s.think_reopen) {
++                if (s.answer_temp != null) if (s.sampling) |*smp| {
++                    smp.temperature = s.base_temp;
++                };
++            }
+             if (@as(i64, t) == s.think_end) {
+                 s.think_open = false;
+                 if (s.answer_from == null) s.answer_from = s.emitted().len;
++                if (s.answer_temp) |at| if (s.sampling) |*smp| {
++                    smp.temperature = at;
++                };
+             }
+             if (s.grammar) |g| {
+                 if (g.finished() and !s.isEos(t)) { // the grammar's stop token ends the reply (eos ignored or not)
+@@ -638,6 +803,192 @@ pub const Stream = struct {
+     }
+ };
+ 
++test "two-phase answer temperature: parseAnswerTemp validates finite non-negative floats" {
++    try std.testing.expectEqual(@as(?f64, null), Stream.parseAnswerTemp(null));
++    try std.testing.expectEqual(@as(?f64, null), Stream.parseAnswerTemp(""));
++    try std.testing.expectEqual(@as(?f64, null), Stream.parseAnswerTemp("bad"));
++    try std.testing.expectEqual(@as(?f64, null), Stream.parseAnswerTemp("-0.1"));
++    try std.testing.expectEqual(@as(?f64, null), Stream.parseAnswerTemp("nan"));
++    try std.testing.expectEqual(@as(?f64, null), Stream.parseAnswerTemp("inf"));
++    try std.testing.expectEqual(@as(?f64, 0.0), Stream.parseAnswerTemp("0"));
++    try std.testing.expectEqual(@as(?f64, 0.0), Stream.parseAnswerTemp("0.0"));
++    try std.testing.expectEqual(@as(?f64, 0.2), Stream.parseAnswerTemp(" 0.2 "));
++}
++
++test "two-phase answer temperature: </think> switches to answer_temp and second <think> restores base_temp" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{
++        .id = "qwen4-at",
++        .prompt = &.{1},
++        .max_new = 32,
++        .sampling = .{ .seed = 9, .temperature = 1.0 },
++        .think_reopen = 90,
++        .think_end = 91,
++        .answer_temp = 0.0,
++    });
++    defer s.deinit(gpa);
++    _ = try s.commit(gpa, &.{ 5, 6 }, &.{});
++    try std.testing.expectEqual(@as(f64, 1.0), s.sampling.?.temperature);
++    _ = try s.commit(gpa, &.{91}, &.{});
++    try std.testing.expectEqual(@as(f64, 0.0), s.sampling.?.temperature);
++    _ = try s.commit(gpa, &.{ 7, 8 }, &.{});
++    try std.testing.expectEqual(@as(f64, 0.0), s.sampling.?.temperature);
++    _ = try s.commit(gpa, &.{90}, &.{});
++    try std.testing.expectEqual(@as(f64, 1.0), s.sampling.?.temperature);
++    _ = try s.commit(gpa, &.{ 9, 91 }, &.{});
++    try std.testing.expectEqual(@as(f64, 0.0), s.sampling.?.temperature);
++
++    var low = try Stream.init(gpa, .{
++        .id = "low-at",
++        .prompt = &.{1},
++        .max_new = 16,
++        .sampling = .{ .seed = 9, .temperature = 0.1 },
++        .think_end = 91,
++        .answer_temp = 0.2,
++    });
++    defer low.deinit(gpa);
++    _ = try low.commit(gpa, &.{ 5, 91 }, &.{});
++    try std.testing.expectEqual(@as(f64, 0.1), low.sampling.?.temperature);
++}
++
++test "adaptive effort: confident stream stays at tier 0 and fires warn1 early" {
++    const gpa = std.testing.allocator;
++    const cues = [_]u32{ 500, 501 };
++    var s = try Stream.init(gpa, .{
++        .id = "easy",
++        .prompt = &.{1},
++        .max_new = 32768,
++        .think_budget = 1024,
++        .think_warn = &.{ 80, 81 },
++        .think_warn_at = 614,
++        .think_warn2 = &.{ 82, 83 },
++        .think_warn2_at = 870,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++        .adaptive_think = .{ .tiers = .{ 1024, 4096, 12288, 24576 }, .tier_count = 4, .cues = &cues },
++    });
++    defer s.deinit(gpa);
++    for (0..8) |_| s.observeDraftRound(true, 7, 6);
++    var tok: [613]u32 = undefined;
++    for (&tok, 0..) |*x, i| x.* = @intCast(1000 + i);
++    _ = try s.commit(gpa, &tok, &.{});
++    try std.testing.expect(!s.maybePromoteThink(&.{2000}));
++    try std.testing.expectEqual(@as(u8, 0), s.adapt_tier);
++    try std.testing.expectEqual(@as(u32, 1024), s.think_budget);
++    try std.testing.expectEqual(@as(?usize, 0), s.thinkCut(&[_]u32{2000}));
++}
++
++test "adaptive effort: uncertain or backtracking stream promotes tier 0 -> 1 -> 2 suppressing premature warn1" {
++    const gpa = std.testing.allocator;
++    const cues = [_]u32{ 500, 501 };
++    var s = try Stream.init(gpa, .{
++        .id = "hard",
++        .prompt = &.{1},
++        .max_new = 32768,
++        .think_budget = 1024,
++        .think_warn = &.{ 80, 81 },
++        .think_warn_at = 614,
++        .think_warn2 = &.{ 82, 83 },
++        .think_warn2_at = 870,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++        .adaptive_think = .{ .tiers = .{ 1024, 4096, 12288, 24576 }, .tier_count = 4, .cues = &cues },
++    });
++    defer s.deinit(gpa);
++    for (0..6) |_| s.observeDraftRound(true, 7, 2);
++    var tok0: [613]u32 = undefined;
++    for (&tok0, 0..) |*x, i| x.* = @intCast(1000 + i);
++    _ = try s.commit(gpa, &tok0, &.{});
++    try std.testing.expect(s.maybePromoteThink(&.{2000}));
++    try std.testing.expectEqual(@as(u8, 1), s.adapt_tier);
++    try std.testing.expectEqual(@as(u32, 4096), s.think_budget);
++    try std.testing.expectEqual(@as(u32, 2457), s.think_warn_at);
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&[_]u32{2000}));
++    for (0..20) |_| s.observeDraftRound(true, 7, 6);
++    var tok1: [1843]u32 = undefined;
++    for (&tok1, 0..) |*x, i| x.* = @intCast(3000 + i);
++    tok1[1800] = 500;
++    tok1[1820] = 501;
++    _ = try s.commit(gpa, &tok1, &.{});
++    try std.testing.expect(s.maybePromoteThink(&.{9000}));
++    try std.testing.expectEqual(@as(u8, 2), s.adapt_tier);
++    try std.testing.expectEqual(@as(u32, 12288), s.think_budget);
++    try std.testing.expectEqual(@as(u32, 7372), s.think_warn_at);
++    try std.testing.expectEqual(@as(?usize, null), s.thinkCut(&[_]u32{9000}));
++}
++
++test "adaptive effort: refuses promotion on repetitive filler and on natural think_end" {
++    const gpa = std.testing.allocator;
++    const cues = [_]u32{500};
++    var s = try Stream.init(gpa, .{
++        .id = "filler",
++        .prompt = &.{1},
++        .max_new = 16384,
++        .think_budget = 1024,
++        .think_warn = &.{ 80, 81 },
++        .think_warn_at = 614,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++        .adaptive_think = .{ .tiers = .{ 1024, 4096, 12288, 0 }, .tier_count = 3, .cues = &cues },
++    });
++    defer s.deinit(gpa);
++    for (0..6) |_| s.observeDraftRound(true, 7, 1);
++    var rep: [613]u32 = undefined;
++    for (&rep, 0..) |*x, i| x.* = @intCast(500 + (i % 4));
++    _ = try s.commit(gpa, &rep, &.{});
++    try std.testing.expect(!s.maybePromoteThink(&.{500}));
++    try std.testing.expectEqual(@as(u8, 0), s.adapt_tier);
++
++    var s2 = try Stream.init(gpa, .{
++        .id = "close",
++        .prompt = &.{1},
++        .max_new = 16384,
++        .think_budget = 1024,
++        .think_warn = &.{ 80, 81 },
++        .think_warn_at = 614,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++        .adaptive_think = .{ .tiers = .{ 1024, 4096, 12288, 0 }, .tier_count = 3, .cues = &cues },
++    });
++    defer s2.deinit(gpa);
++    for (0..6) |_| s2.observeDraftRound(true, 7, 1);
++    var div: [612]u32 = undefined;
++    for (&div, 0..) |*x, i| x.* = @intCast(1000 + i);
++    _ = try s2.commit(gpa, &div, &.{});
++    try std.testing.expect(!s2.maybePromoteThink(&.{ 91, 2000 }));
++    try std.testing.expectEqual(@as(u8, 0), s2.adapt_tier);
++}
++
++test "adaptive effort: non-head rounds ignored and 0.38 default avoids over-promotion" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{
++        .id = "copy-ignored",
++        .prompt = &.{1},
++        .max_new = 16384,
++        .think_budget = 1024,
++        .think_warn = &.{ 80, 81 },
++        .think_warn_at = 614,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++        .adaptive_think = .{ .tiers = .{ 1024, 4096, 12288, 0 }, .tier_count = 3 },
++    });
++    defer s.deinit(gpa);
++    for (0..8) |_| s.observeDraftRound(false, 15, 2);
++    try std.testing.expectEqual(@as(u32, 0), s.adapt_acc_rounds);
++    try std.testing.expectApproxEqAbs(@as(f32, 1.0), s.adapt_acc_ema, 1e-6);
++    for (0..6) |_| s.observeDraftRound(true, 7, 3);
++    try std.testing.expectEqual(@as(u32, 6), s.adapt_acc_rounds);
++    const ema_after_head = s.adapt_acc_ema;
++    for (0..8) |_| s.observeDraftRound(false, 15, 1);
++    try std.testing.expectEqual(@as(u32, 6), s.adapt_acc_rounds);
++    try std.testing.expectApproxEqAbs(ema_after_head, s.adapt_acc_ema, 1e-6);
++    var tok: [613]u32 = undefined;
++    for (&tok, 0..) |*x, i| x.* = @intCast(1000 + i);
++    _ = try s.commit(gpa, &tok, &.{});
++    try std.testing.expect(!s.maybePromoteThink(&.{2000}));
++    try std.testing.expectEqual(@as(u8, 0), s.adapt_tier);
++}
++
+ test {
+     _ = @import("commit_storage_test.zig");
+     _ = @import("stream_test.zig");
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 1fea43b3..83468db8 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -273,7 +273,9 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+     const instruct = input.prompt == null and !thinking and !input.own; // a client's chat with thinking off may take --instruct-sampling's set
+     const reasoning = (thinking or (srv.markers.optional and input.prompt == null)) and srv.info.capability(.reasoning) and (srv.text.vtable.format != .kimi or input.prompt == null); // the prompt renders `thinking`; the reply reads `reasoning`
+     const asked = if (f.get("reasoning_effort")) |e| (if (e == .string) e.string else null) else null;
+-    const effort = srv.effortFor(asked);
++    const adaptive_mode = shouldEnableAdaptive(asked, srv.config.reasoning_effort, adaptiveEffortOn());
++    const template_asked: ?[]const u8 = if (adaptive_mode) adaptiveTemplateEffort(srv) else asked;
++    const effort = srv.effortFor(template_asked);
+     cx.named_effort = if (input.prompt == null) fields_mod.namedEffort(asked, srv.effort_levels) else null; // a raw prompt has no template
+     cx.clear_thinking = fields_mod.flag(f, "clear_thinking");
+     cx.template_fields = f;
+@@ -358,6 +360,28 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+         if (repeated > 0 and srv.info.capability(.thinking_budget)) budget = if (budget > 0) @min(budget, @as(i64, repeated)) else repeated;
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
++        const think_off = if (effort) |e| (std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "off") or (srv.off_effort != null and std.mem.eql(u8, e, srv.off_effort.?))) else false;
++        const adaptive_active = adaptive_mode and !think_off and budget <= 0 and srv.info.capability(.thinking_budget) and srv.think_close.len > 0;
++        if (adaptive_active) {
++            const min_budget: ?u32 = if (f.get("adaptive_min_budget")) |amb| blk: {
++                if (amb == .null) break :blk null;
++                const v = amb.int64() orelse 0;
++                break :blk if (v > 0) @intCast(@min(v, std.math.maxInt(u32))) else null;
++            } else null;
++            const reserve_cfg: u32 = blk: {
++                var r = autoAnswerReserve();
++                if (srv.config.thinking_reserve > 0) {
++                    r = @max(r, @as(u32, @intCast(@min(srv.config.thinking_reserve, std.math.maxInt(u32)))));
++                }
++                break :blk r;
++            };
++            if (adaptiveThinkConfig(request.max_tokens, reserve_cfg, min_budget, srv)) |cfg| {
++                budget = @intCast(cfg.tiers[0]);
++                request.adaptive_think = cfg;
++            }
++        } else if (budget <= 0 and !think_off and autoThinkLandingOn() and srv.info.capability(.thinking_budget) and srv.think_close.len > 0) {
++            _ = applyAutoThinkLanding(&request, &budget, autoAnswerReserve());
++        }
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+         request.loop_stop = request.loop_guard and srv.config.loop_stop;
+         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+@@ -414,10 +438,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input_in: Input, gone: anytype) Failure!Pr
+                 if (request.think_end == null) request.think_end = srv.think_close_end;
+             }
+         };
+-        if (request.think_budget > 0 and request.answer_max > 0 and request.think_close.len > 0) {
+-            const bound = @as(u64, request.think_budget) +| @as(u64, @intCast(request.think_close.len)) +| @as(u64, request.answer_max);
+-            if (bound < request.max_tokens) request.max_tokens = @intCast(bound);
++        if (std.c.getenv("TF_QWEN4_ANSWER_TEMP") != null and srv.think_close_end != null) {
++            if (!think_off) {
++                if (request.think_end == null) request.think_end = srv.think_close_end;
++                if (request.think_reopen == null) request.think_reopen = srv.think_open_id;
++            }
+         }
++        // Tight KV lease bound: uses adaptive ceiling when adaptive_think is active so promotions are never truncated.
++        applyKvLeaseBound(&request);
+     } else if (srv.config.loop_guard and !srv.config.loop_stop) {
+         request.loop_guard = true;
+     }
+@@ -527,3 +555,254 @@ pub fn run(srv: *Server, cx: *Cx, input: Input, sink: ?Sink, gone: anytype) Fail
+ const Generation = @import("chat_generation.zig").Generation;
+ 
+ pub const deltaOf = reply_text.deltaOf;
++
++
++pub const AutoLanding = struct { budget: u32, reserve: u32 };
++
++/// TF_QWEN4_AUTO_THINK_LANDING=1: opt-in two-stage soft landing for OpenAI clients sending `max_tokens` without
++/// `thinking_budget`. Reserves at least `min(reserve_cfg, max_tokens / 4)` tokens when `max_tokens >= 1024` by
++/// setting `thinking_budget = max_tokens - reserve` without clamping `answer_max` below remaining `max_tokens`.
++pub fn autoThinkLanding(max_tokens: u32, reserve_cfg: u32) ?AutoLanding {
++    if (max_tokens < 1024) return null;
++    const quarter = max_tokens / 4;
++    const reserve = @max(@as(u32, 1), @min(reserve_cfg, quarter));
++    return .{ .budget = max_tokens - reserve, .reserve = reserve };
++}
++
++/// Applies `autoThinkLanding` to `budget` while leaving `request.answer_max` untouched (0 = unlimited up to `max_tokens`),
++/// so early-ending thoughts retain full `max_tokens` headroom for answers and tool calls.
++pub fn applyAutoThinkLanding(request: *const api.Request, budget: *i64, reserve_cfg: u32) bool {
++    if (budget.* > 0) return false;
++    const auto = autoThinkLanding(request.max_tokens, reserve_cfg) orelse return false;
++    budget.* = @intCast(auto.budget);
++    return true;
++}
++
++fn autoThinkLandingOn() bool {
++    const v = std.c.getenv("TF_QWEN4_AUTO_THINK_LANDING") orelse return false;
++    return v[0] == '1';
++}
++
++pub fn autoAnswerReserveFor(raw: ?[]const u8) u32 {
++    const text = raw orelse return 4096;
++    const parsed = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \t\r\n"), 10) catch return 4096;
++    return if (parsed > 0) parsed else 4096;
++}
++
++fn autoAnswerReserve() u32 {
++    return autoAnswerReserveFor(if (std.c.getenv("TF_QWEN4_AUTO_ANSWER_RESERVE")) |v| std.mem.span(v) else null);
++}
++
++/// Effective maximum thinking budget for KV lease bounding: when adaptive_think is active,
++/// mid-stream promotions can reach `tiers[tier_count - 1]` (ceiling), never clamp `max_tokens` to tier 0.
++pub fn kvLeaseThinkBudget(request: *const api.Request) u32 {
++    if (request.adaptive_think.tier_count > 0) {
++        const top_idx = @min(@as(usize, request.adaptive_think.tier_count), api.AdaptiveThink.max_tiers) - 1;
++        return @max(request.think_budget, request.adaptive_think.tiers[top_idx]);
++    }
++    return request.think_budget;
++}
++
++/// Apply the tight KV lease bound using `kvLeaseThinkBudget(request)` so adaptive tier promotions
++/// are never truncated by `answer_max` clamping `request.max_tokens` to `tiers[0] + answer_max`.
++pub fn applyKvLeaseBound(request: *api.Request) void {
++    const lease_budget = kvLeaseThinkBudget(request);
++    if (lease_budget > 0 and request.answer_max > 0 and request.think_close.len > 0) {
++        const bound = @as(u64, lease_budget) +| @as(u64, @intCast(request.think_close.len)) +| @as(u64, request.answer_max);
++        if (bound < request.max_tokens) request.max_tokens = @intCast(bound);
++    }
++}
++
++/// Whether elastic reasoning effort should activate: explicit `reasoning_effort="auto"`, or unset when server
++/// `--reasoning-effort auto` or `TF_QWEN4_ADAPTIVE_EFFORT=1` is active. Explicit `low|medium|high|xhigh|max|none` stays untouched.
++pub fn shouldEnableAdaptive(asked: ?[]const u8, server_effort: ?[]const u8, env_on: bool) bool {
++    if (asked) |e| return std.mem.eql(u8, e, "auto");
++    if (server_effort) |se| if (std.mem.eql(u8, se, "auto")) return true;
++    return env_on;
++}
++
++fn adaptiveEffortOn() bool {
++    const v = std.c.getenv("TF_QWEN4_ADAPTIVE_EFFORT") orelse return false;
++    return v[0] == '1';
++}
++
++/// Chat-template effort rendered for `reasoning_effort="auto"`: env override if non-empty,
++/// else non-auto `server_default`, else `"high"` so Qwen4 `"auto"` and `"high"` render bit-exact identical KV prefixes.
++pub fn adaptiveTemplateEffortFor(raw_env: ?[]const u8, server_default: ?[]const u8) []const u8 {
++    if (raw_env) |v| {
++        const s = std.mem.trim(u8, v, " \t\r\n");
++        if (s.len > 0) return s;
++    }
++    if (server_default) |sd| {
++        if (!std.mem.eql(u8, sd, "auto")) return sd;
++    }
++    return "high";
++}
++
++fn adaptiveTemplateEffort(srv: *const Server) []const u8 {
++    const raw = if (std.c.getenv("TF_QWEN4_ADAPTIVE_TEMPLATE_EFFORT")) |v| std.mem.span(v) else null;
++    return adaptiveTemplateEffortFor(raw, srv.config.reasoning_effort);
++}
++
++pub fn adaptiveConfThrFor(raw: ?[]const u8) f32 {
++    const text = raw orelse return 0.38;
++    const parsed = std.fmt.parseFloat(f32, std.mem.trim(u8, text, " \t\r\n")) catch return 0.38;
++    if (!std.math.isFinite(parsed) or parsed <= 0.0 or parsed >= 1.0) return 0.38;
++    return parsed;
++}
++
++pub fn adaptiveNllThrFor(raw: ?[]const u8) f32 {
++    const text = raw orelse return 0.70;
++    const parsed = std.fmt.parseFloat(f32, std.mem.trim(u8, text, " \t\r\n")) catch return 0.70;
++    if (!std.math.isFinite(parsed) or parsed <= 0.0) return 0.70;
++    return parsed;
++}
++
++pub fn adaptiveCueThrFor(raw: ?[]const u8) u16 {
++    const text = raw orelse return 2;
++    return std.fmt.parseInt(u16, std.mem.trim(u8, text, " \t\r\n"), 10) catch 2;
++}
++
++/// Build strictly ascending adaptive tier ladder clamped `<= ceiling = max_tokens - reserve` (min tier 512).
++/// Default Qwen4 tiers: `8192,16384,24576` (each clamped `<= ceiling`, deduplicated).
++/// When `min_budget` is provided, clamps it safely to `[tiers[0], ceiling]` and raises the starting tier to that floor.
++pub fn adaptiveTiersFor(max_tokens: u32, reserve_cfg: u32, raw_tiers: ?[]const u8, min_budget: ?u32) ?api.AdaptiveThink {
++    const landing = autoThinkLanding(max_tokens, reserve_cfg) orelse return null;
++    const ceiling = landing.budget;
++    var out: api.AdaptiveThink = .{};
++    var count: usize = 0;
++    var clamped_any = false;
++    const spec = raw_tiers orelse "8192,16384,24576";
++    var it = std.mem.splitScalar(u8, spec, ',');
++    while (it.next()) |part| {
++        if (count >= api.AdaptiveThink.max_tiers) break;
++        const trimmed = std.mem.trim(u8, part, " \t\r\n");
++        if (trimmed.len == 0) continue;
++        const parsed = std.fmt.parseInt(u32, trimmed, 10) catch continue;
++        if (parsed < 512) continue;
++        if (parsed > ceiling) {
++            clamped_any = true;
++            continue;
++        }
++        if (count > 0 and parsed <= out.tiers[count - 1]) continue;
++        out.tiers[count] = parsed;
++        count += 1;
++    }
++    if (count == 0 or (clamped_any and count < api.AdaptiveThink.max_tiers and out.tiers[count - 1] < ceiling)) {
++        out.tiers[count] = ceiling;
++        count += 1;
++    }
++    if (min_budget) |mb| if (mb > 0) {
++        const floor = @min(@max(mb, out.tiers[0]), ceiling);
++        var raised: [api.AdaptiveThink.max_tiers]u32 = @splat(0);
++        raised[0] = floor;
++        var rcount: usize = 1;
++        for (out.tiers[0..count]) |t| {
++            if (t > floor and rcount < api.AdaptiveThink.max_tiers) {
++                raised[rcount] = t;
++                rcount += 1;
++            }
++        }
++        out.tiers = raised;
++        count = rcount;
++    };
++    out.tier_count = @intCast(count);
++    return out;
++}
++
++fn adaptiveThinkConfig(max_tokens: u32, reserve_cfg: u32, min_budget: ?u32, srv: *const Server) ?api.AdaptiveThink {
++    const raw_tiers = if (std.c.getenv("TF_QWEN4_ADAPTIVE_TIERS")) |v| std.mem.span(v) else null;
++    var cfg = adaptiveTiersFor(max_tokens, reserve_cfg, raw_tiers, min_budget) orelse return null;
++    cfg.warn1_pct = srv.think_warn_pct;
++    cfg.warn1_max = srv.think_warn_max;
++    cfg.warn2_pct = srv.think_warn2_pct;
++    cfg.conf_thr = adaptiveConfThrFor(if (std.c.getenv("TF_QWEN4_ADAPTIVE_CONF_THR")) |v| std.mem.span(v) else null);
++    cfg.nll_thr = adaptiveNllThrFor(if (std.c.getenv("TF_QWEN4_ADAPTIVE_NLL_THR")) |v| std.mem.span(v) else null);
++    cfg.cue_thr = adaptiveCueThrFor(if (std.c.getenv("TF_QWEN4_ADAPTIVE_CUE_THR")) |v| std.mem.span(v) else null);
++    cfg.cues = srv.think_cues;
++    return cfg;
++}
++
++test "autoThinkLanding: clamps reserve to <= max_tokens/4 and requires max_tokens >= 1024" {
++    try std.testing.expectEqual(@as(?AutoLanding, null), autoThinkLanding(512, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, null), autoThinkLanding(1023, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 768, .reserve = 256 }), autoThinkLanding(1024, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 4608, .reserve = 1536 }), autoThinkLanding(6144, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 12288, .reserve = 4096 }), autoThinkLanding(16384, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 28672, .reserve = 4096 }), autoThinkLanding(32768, 4096));
++    try std.testing.expectEqual(@as(?AutoLanding, .{ .budget = 24576, .reserve = 8192 }), autoThinkLanding(32768, 8192));
++    try std.testing.expectEqual(@as(u32, 4096), autoAnswerReserveFor(null));
++    try std.testing.expectEqual(@as(u32, 4096), autoAnswerReserveFor("0"));
++    try std.testing.expectEqual(@as(u32, 2048), autoAnswerReserveFor(" 2048 "));
++}
++
++test "applyAutoThinkLanding: sets budget = max_tokens - reserve without clamping answer_max" {
++    const req6k: api.Request = .{ .prompt = &.{}, .max_tokens = 6144 };
++    var budget: i64 = 0;
++    try std.testing.expect(applyAutoThinkLanding(&req6k, &budget, 4096));
++    try std.testing.expectEqual(@as(i64, 4608), budget);
++    try std.testing.expectEqual(@as(u32, 0), req6k.answer_max);
++    var explicit: i64 = 6000;
++    try std.testing.expect(!applyAutoThinkLanding(&req6k, &explicit, 4096));
++    try std.testing.expectEqual(@as(i64, 6000), explicit);
++    const req_am: api.Request = .{ .prompt = &.{}, .max_tokens = 32768, .answer_max = 8192 };
++    var budget32k: i64 = 0;
++    try std.testing.expect(applyAutoThinkLanding(&req_am, &budget32k, 4096));
++    try std.testing.expectEqual(@as(i64, 28672), budget32k);
++    try std.testing.expectEqual(@as(u32, 8192), req_am.answer_max);
++}
++
++test "adaptive effort: shouldEnableAdaptive keeps explicit efforts untouched and activates on auto/CLI/env" {
++    try std.testing.expect(!shouldEnableAdaptive(null, null, false));
++    try std.testing.expect(shouldEnableAdaptive(null, null, true));
++    try std.testing.expect(shouldEnableAdaptive(null, "auto", false));
++    try std.testing.expect(!shouldEnableAdaptive(null, "high", false));
++    try std.testing.expect(shouldEnableAdaptive("auto", null, false));
++    try std.testing.expect(shouldEnableAdaptive("auto", "high", false));
++    for ([_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" }) |explicit| {
++        try std.testing.expect(!shouldEnableAdaptive(explicit, "auto", true));
++        try std.testing.expect(!shouldEnableAdaptive(explicit, null, false));
++    }
++}
++
++test "adaptive effort: adaptiveTiersFor builds Qwen4 8192..24576 ladder clamped <= ceiling" {
++    const t32k = adaptiveTiersFor(32768, 4096, null, null).?;
++    try std.testing.expectEqual(@as(u8, 3), t32k.tier_count);
++    try std.testing.expectEqualSlices(u32, &.{ 8192, 16384, 24576 }, t32k.tiers[0..t32k.tier_count]);
++    const t16k = adaptiveTiersFor(16384, 4096, null, null).?;
++    try std.testing.expectEqual(@as(u8, 2), t16k.tier_count);
++    try std.testing.expectEqualSlices(u32, &.{ 8192, 12288 }, t16k.tiers[0..t16k.tier_count]);
++    const t6k = adaptiveTiersFor(6144, 4096, null, null).?;
++    try std.testing.expectEqual(@as(u8, 1), t6k.tier_count);
++    try std.testing.expectEqualSlices(u32, &.{4608}, t6k.tiers[0..t6k.tier_count]);
++    const t4k = adaptiveTiersFor(4096, 4096, null, null).?;
++    try std.testing.expectEqual(@as(u8, 1), t4k.tier_count);
++    try std.testing.expectEqualSlices(u32, &.{3072}, t4k.tiers[0..t4k.tier_count]);
++    try std.testing.expect(adaptiveTiersFor(512, 4096, null, null) == null);
++    const min12k = adaptiveTiersFor(32768, 4096, null, 12288).?;
++    try std.testing.expectEqual(@as(u8, 3), min12k.tier_count);
++    try std.testing.expectEqualSlices(u32, &.{ 12288, 16384, 24576 }, min12k.tiers[0..min12k.tier_count]);
++    const custom = adaptiveTiersFor(32768, 4096, "4096,8192,16384,24576", null).?;
++    try std.testing.expectEqual(@as(u8, 4), custom.tier_count);
++    try std.testing.expectEqualSlices(u32, &.{ 4096, 8192, 16384, 24576 }, custom.tiers[0..custom.tier_count]);
++}
++
++test "adaptive effort: applyKvLeaseBound uses adaptive ceiling and adaptiveTemplateEffortFor maps auto -> high" {
++    const close_toks = [_]u32{ 90, 91 };
++    const cfg = adaptiveTiersFor(32768, 4096, null, null).?;
++    var req: api.Request = .{
++        .prompt = &.{},
++        .max_tokens = 36864,
++        .think_budget = cfg.tiers[0],
++        .think_close = &close_toks,
++        .answer_max = 32768,
++        .adaptive_think = cfg,
++    };
++    try std.testing.expectEqual(@as(u32, 24576), kvLeaseThinkBudget(&req));
++    applyKvLeaseBound(&req);
++    try std.testing.expectEqual(@as(u32, 36864), req.max_tokens);
++    try std.testing.expectEqualStrings("high", adaptiveTemplateEffortFor(null, null));
++    try std.testing.expectEqualStrings("high", adaptiveTemplateEffortFor(null, "auto"));
++    try std.testing.expectEqualStrings("xhigh", adaptiveTemplateEffortFor(null, "xhigh"));
++    try std.testing.expectEqualStrings("high", adaptiveTemplateEffortFor(" high ", "xhigh"));
++}
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index 09112ac5..0813c037 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -6,7 +6,7 @@ const Value = json.Value;
+ const Cx = errors.Cx;
+ const Allocator = std.mem.Allocator;
+ 
+-pub const efforts = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max" };
++pub const efforts = [_][]const u8{ "none", "minimal", "low", "medium", "high", "xhigh", "max", "auto" };
+ const effort_order = [_][]const u8{ "max", "xhigh", "high", "medium", "low", "minimal" }; // highest first
+ 
+ /// Python's type name for ``'<type>' object has no attribute 'get'``.
+@@ -61,7 +61,7 @@ pub fn stopOptions(cx: *Cx, fields: Value) errors.Refused!Stops {
+     return out;
+ }
+ 
+-const integer_fields = [_][]const u8{ "answer_max", "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "thinking_warn2_at", "thinking_warn_at", "top_k" };
++const integer_fields = [_][]const u8{ "adaptive_min_budget", "answer_max", "max_completion_tokens", "max_tokens", "seed", "thinking_budget", "thinking_warn2_at", "thinking_warn_at", "top_k" };
+ 
+ /// ``parse_numbers``: the body with its numeric fields as numbers, or Python's refusal.
+ pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
+@@ -221,9 +221,14 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
+         effort = k.field("reasoning_effort");
+     };
+     if (effort) |e| {
+-        if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
+-        out.effort = coerceEffort(e.string, levels);
+-        out.enable = !std.mem.eql(u8, e.string, "none");
++        if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh, max or auto");
++        if (std.mem.eql(u8, e.string, "auto")) {
++            out.effort = "auto";
++            out.enable = true;
++        } else {
++            out.effort = coerceEffort(e.string, levels);
++            out.enable = !std.mem.eql(u8, e.string, "none");
++        }
+     }
+     if (kw_object) if (enable) |on| {
+         out.enable = on.truthy();
+@@ -253,7 +258,8 @@ fn order(name: []const u8) ?usize {
+ /// The effort a request itself names, on the template's levels; null for none or `none` (never --reasoning-effort).
+ pub fn namedEffort(request: ?[]const u8, levels: []const []const u8) ?[]const u8 {
+     const e = request orelse return null;
+-    return if (std.mem.eql(u8, e, "none")) null else coerceEffort(e, levels);
++    if (std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "auto")) return null;
++    return coerceEffort(e, levels);
+ }
+ 
+ /// The nearest level the template names, ties going higher; xhigh and none stay.
+@@ -375,3 +381,20 @@ test "efforts and numbers" {
+     try std.testing.expectEqualStrings("-12", (try pyIntText(arena.allocator(), " -0_12 ")).?);
+     try std.testing.expect(try pyIntText(arena.allocator(), "8.0") == null);
+ }
++
++test "adaptive effort: fields accept auto, list auto in refusal, and parse adaptive_min_budget" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: Cx = .{ .a = a };
++    const levels = [_][]const u8{ "low", "high", "xhigh" };
++    const parsed = try thinkingFields(&cx, (try json.parse(a, "{\"reasoning_effort\":\"auto\"}")).ok, &levels);
++    try std.testing.expectEqualStrings("auto", parsed.effort.?);
++    try std.testing.expectEqual(@as(?bool, true), parsed.enable);
++    try std.testing.expectEqual(@as(?[]const u8, null), namedEffort("auto", &levels));
++    try std.testing.expectError(error.Refused, thinkingFields(&cx, (try json.parse(a, "{\"reasoning_effort\":\"turbo\"}")).ok, &levels));
++    try std.testing.expectEqualStrings("reasoning_effort must be none, minimal, low, medium, high, xhigh, max or auto", cx.message);
++    const nums = try parseNumbers(&cx, (try json.parse(a, "{\"adaptive_min_budget\":4096}")).ok);
++    try std.testing.expectEqual(@as(?i64, 4096), nums.get("adaptive_min_budget").?.int64());
++    try std.testing.expectError(error.Refused, parseNumbers(&cx, (try json.parse(a, "{\"adaptive_min_budget\":\"nope\"}")).ok));
++}
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 74e97300..3df500ec 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -150,7 +150,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
+     };
+     const sampling = try json.newObject(cx.a);
+-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "thinking_warn_at", "thinking_warn2_at", "answer_max", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
++    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed", "priority", "model", "draft", "thinking_budget", "adaptive_min_budget", "thinking_warn_at", "thinking_warn2_at", "answer_max", "ignore_eos", "return_token_ids", "return_progress", "stop", "grammar_budget", "deadline_s" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+     try grammar.refusal(cx, body);
+     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
+     if (body.field("parallel_tool_calls")) |p| if (p == .bool and !p.bool) try sampling.put(cx.a, "tool_call_single", .{ .bool = true });
+diff --git a/zig/src/server/responses_translate.zig b/zig/src/server/responses_translate.zig
+index ef4750fe..5aea24af 100644
+--- a/zig/src/server/responses_translate.zig
++++ b/zig/src/server/responses_translate.zig
+@@ -9,7 +9,7 @@ const Value = json.Value;
+ const Cx = errors.Cx;
+ const Allocator = std.mem.Allocator;
+ /// Fields a chat completion reads as they are: OpenAI's and this server's own.
+-const passed = [_][]const u8{ "model", "temperature", "top_p", "top_k", "min_p", "seed", "stream", "parallel_tool_calls", "stop", "draft", "thinking_budget", "ignore_eos", "priority", "return_token_ids", "return_progress", "chat_template_kwargs", "grammar_budget", "cache_salt" };
++const passed = [_][]const u8{ "model", "temperature", "top_p", "top_k", "min_p", "seed", "stream", "parallel_tool_calls", "stop", "draft", "thinking_budget", "adaptive_min_budget", "ignore_eos", "priority", "return_token_ids", "return_progress", "chat_template_kwargs", "grammar_budget", "cache_salt" };
+ const refused = [_][2][]const u8{
+     .{ "conversation", "conversations are not supported: send previous_response_id or the items" },
+     .{ "prompt", "prompt templates are not supported: send input and instructions" },
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 71c45973..b2f99fbc 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -85,11 +85,13 @@ pub const Server = struct {
+     eos: []const u32 = &.{},
+     think_close: []const u32 = &.{},
+     think_close_end: ?u32 = null,
++    think_open_id: ?u32 = null, // `<think>` token ID for restoring base_temp if a second think block opens
+     think_warn: []const u32 = &.{}, // stage-1 soft wrap-up cue injected inside <think> before budget close
+     think_warn_pct: u32 = 60, // stage-1 cue percentage of thinking_budget (default 60%; 0 disables)
+     think_warn_max: u32 = 0, // optional absolute token cap for stage-1 cue (0 disables cap)
+     think_warn2: []const u32 = &.{}, // stage-2 final wrap-up cue injected inside <think> before budget close
+     think_warn2_pct: u32 = 85, // stage-2 cue percentage of thinking_budget (default 85%; 0 disables)
++    think_cues: []const u32 = &.{}, // pre-encoded single-token backtracking cues for elastic reasoning effort
+     /// Template's empty system turn prefix (`<|im_start|>system\n<|im_end|>\n`), stripped when Folded Memory fires.
+     empty_system_prefix: []const u32 = &.{},
+     metrics: metrics.Metrics,
+@@ -204,6 +206,7 @@ pub const Server = struct {
+             const trail = try text.encode(a, "\n\n", false);
+             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
+             srv.think_close_end = end;
++            srv.think_open_id = text.tokenId("<think>");
+             const warn = envText("TF_THINK_WARN", "\n\n(Check-in: I have used over half my thinking budget. Stay focused on the concrete solution without restarting dead-end paths, and work steadily toward a complete answer.)\n\n");
+             const warn2 = envText("TF_THINK_WARN2", "\n\n(Final wrap-up: my thinking budget is almost finished. Stop exploring alternatives now, lock in my final design/answer from the work above, and conclude thinking in the next few lines.)\n\n");
+             if (warn.len > 0) srv.think_warn = try text.encode(a, warn, false);
+@@ -211,8 +214,30 @@ pub const Server = struct {
+             if (std.c.getenv("TF_THINK_WARN_PCT")) |v| srv.think_warn_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 60;
+             if (std.c.getenv("TF_THINK_WARN_MAX")) |v| srv.think_warn_max = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+             if (std.c.getenv("TF_THINK_WARN2_PCT")) |v| srv.think_warn2_pct = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 85;
+-            if (config.thinking_budget > 0 and (srv.think_warn.len > 0 or srv.think_warn2.len > 0)) {
+-                log.line("soft thinking landing: warn1 {d} tok at {d}%, warn2 {d} tok at {d}%, close {d} tok", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_warn2.len, srv.think_warn2_pct, srv.think_close.len });
++            var cue_ids: std.ArrayList(u32) = .empty;
++            const cue_words = [_][]const u8{
++                "Wait",          " Wait",          "wait",          " wait",
++                "Wait,",         " Wait,",         "Actually",      " Actually",
++                "Actually,",     " Actually,",     "Let me",        " Let me",
++                "Hold",          " Hold",          "Hold on",       " Hold on",
++                "Hmm",           " Hmm",           "Alternatively", " Alternatively",
++                "However",       " However",       "Check",         " Check",
++                "Verify",        " Verify",        "wrong",         " wrong",
++                "mistake",       " mistake",       "careful",       " careful",
++                "recheck",       " recheck",       "contradiction", " contradiction",
++            };
++            for (cue_words) |cw| {
++                const enc = text.encode(a, cw, false) catch continue;
++                if (enc.len == 1 and std.mem.indexOfScalar(u32, cue_ids.items, enc[0]) == null) {
++                    try cue_ids.append(a, enc[0]);
++                }
++            }
++            srv.think_cues = cue_ids.items;
++            const auto_effort = if (config.reasoning_effort) |re| std.mem.eql(u8, re, "auto") else false;
++            const auto_landing = if (std.c.getenv("TF_QWEN4_AUTO_THINK_LANDING")) |v| v[0] == '1' else false;
++            const adapt_env = if (std.c.getenv("TF_QWEN4_ADAPTIVE_EFFORT")) |v| v[0] == '1' else false;
++            if ((config.thinking_budget > 0 or auto_effort or auto_landing or adapt_env) and (srv.think_warn.len > 0 or srv.think_warn2.len > 0)) {
++                log.line("soft thinking landing: warn1 {d} tok at {d}%, warn2 {d} tok at {d}%, close {d} tok, cues {d}", .{ srv.think_warn.len, srv.think_warn_pct, srv.think_warn2.len, srv.think_warn2_pct, srv.think_close.len, srv.think_cues.len });
+             }
+         }
+         // the header a memory prompt strips, encoded only where the engine serves learning

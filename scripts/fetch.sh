@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Download the Qwen4-35B-A3B-FP8 checkpoint (Qwen/Qwen4-35B-A3B-FP8 at a pinned revision) into MODEL_DIR,
-# with `drafter` the DFlash2 draft model (RadixArk/Qwen4-35B-A3B-Dflash2 at a pinned revision) into DRAFTER_DIR,
+# Download the Qwen4-35B-A3B-FP8 checkpoint (Qwen/Qwen4-35B-A3B-FP8 @ 1207 MTP pinned revision) into MODEL_DIR,
+# with `drafter` the opt-in DFlash2 draft model (RadixArk/Qwen4-35B-A3B-Dflash2, only needed when DRAFTER=dflash2) into DRAFTER_DIR,
 # or with `bf16-ngram` the 128 unquantized BF16 ngram_embedding PLE shards from Qwen/Qwen4-35B-A3B into BF16_NGRAM_RAW_DIR / BF16_NGRAM_DIR.
 # Atomic download to .part (resumable via curl -C -); verify SHA-256 of pinned files when present, retrying from offset 0 once on corrupt partial.
 # Usage: scripts/fetch.sh [DIR]  |  scripts/fetch.sh drafter [DIR]  |  scripts/fetch.sh bf16-ngram [RAW_DIR] [OVERLAY_DIR]

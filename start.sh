@@ -1,33 +1,36 @@
 #!/usr/bin/env bash
 # Serve Qwen4-35B-A3B-FP8 with TensorFold's Zig engine on one DGX Spark: runs scripts/prepare.sh when the image or the
-# checkpoint check is not current, launches tensorfold-native serve on port 8888 with the DFlash2 draft model
-# (RadixArk/Qwen4-35B-A3B-Dflash2), waits until the OpenAI API answers, then runs a smoke test.
+# checkpoint check is not current, launches tensorfold-native serve on port 8888 with the checkpoint's embedded 1207 MTP
+# drafter (or opt-in DRAFTER=dflash2), waits until the OpenAI API answers, then runs a smoke test.
 # Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                         # 1,048,576-token window, 4 streams, 12 GiB cache, fp8 KV, BF16 ngram PLE, DFlash2
+#   ./start.sh                         # 512K x 4 streams, 36 GiB cache, fp8 KV, BF16 ngram PLE, 1207 MTP (DRAFTS=4)
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
-#   PRESET=512k ./start.sh restart     # 512K x 4 + 36 GiB prompt cache (best multi-session concurrent TTFT)
-#   PRESET=1m-2x ./start.sh restart    # 1M x 2 + 36 GiB prompt cache (full 1M window for 1-2 heavy sessions)
-#   THINKING_GOVERNOR=1 ./start.sh restart  # opt-in Pareto thinking governor (B=8192, R=4096, loop-guard, tool-think-close)
+#   PRESET=512k ./start.sh restart     # alias for default: 512K x 4 + 36 GiB prompt cache (VISION=1 compatible)
+#   PRESET=1m-3x ./start.sh restart    # 1M x 3 + 12 GiB prompt cache (full 1M window + 1207 MTP safe with RESERVE=8)
+#   PRESET=1m-2x ./start.sh restart    # 1M x 2 + 36 GiB prompt cache (full 1M window + 36 GiB cache for 1-2 sessions)
+#   THINKING_GOVERNOR=auto ./start.sh restart  # Smart 8K elastic governor (effort=auto 8K/16K/24K, soft landing, answer_temp=0.0)
+#   THINKING_GOVERNOR=1 ./start.sh restart     # Fixed 8192 Pareto governor (B=8192, R=4096, loop-guard, tool-think-close)
+#   DRAFTER=dflash2 ./start.sh restart         # opt-in RadixArk DFlash2 fallback drafter (pair with SUFFIX_SPEC=1 for edits)
 #   ./start.sh restart --parallel 1 --context 262144
 #   CONTEXT=262144 ./start.sh restart  # a shorter window leaves memory for more streams or the prompt cache
-#   PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache (~97 GiB at 1M window)
+#   PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache
 #   BF16_NGRAM=0 ./start.sh restart    # use bundled FP8 PLE instead of BF16 ngram overlay (~56 GiB disk)
 #   DRAFTS=0 ./start.sh restart        # no drafter (--no-drafts)
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
-#   serving  PRESET (default | 512k | 1m-2x), CONTEXT, PARALLEL, MAX_TOKENS, THINKING, THINKING_GOVERNOR,
-#            REASONING_EFFORT, THINKING_BUDGET, THINKING_RESERVE, LOOP_GUARD, TOOL_THINK_CLOSE, PROMPT_CACHE_GIB,
-#            DRAFTS, DRAFTER, KV_DTYPE, BF16_NGRAM, VISION, VISION_URLS, VISION_MAX_IMAGES, VISION_IMAGE_TOKENS,
-#            TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
+#   serving  PRESET (default | 512k | 1m-3x | 1m-2x), CONTEXT, PARALLEL, MAX_TOKENS, THINKING,
+#            THINKING_GOVERNOR (0 | 1 | auto), REASONING_EFFORT, THINKING_BUDGET, THINKING_RESERVE, LOOP_GUARD,
+#            TOOL_THINK_CLOSE, PROMPT_CACHE_GIB, DRAFTS, DRAFTER (mtp | dflash2), SUFFIX_SPEC, KV_DTYPE, BF16_NGRAM,
+#            VISION, VISION_URLS, VISION_MAX_IMAGES, VISION_IMAGE_TOKENS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
 #   files    MODEL_DIR, BF16_NGRAM_RAW_DIR, BF16_NGRAM_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, RUNTIME_BASE_IMAGE, HF_CONTAINER_REPO,
 #            PREBUILT_IMAGE, BUILD_LOCAL, NATIVE_FP_DECODE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
-#   engine   every TENSORFOLD_*, TF_FLASHNEXT_*, TF_REASONING_*, TF_TOOL_CALL_* and TF_KPROF* variable goes into the
-#            container (TENSORFOLD_API_KEY by name only)
+#   engine   every TENSORFOLD_*, TF_FLASHNEXT_*, TF_QWEN4_*, TF_THINK_*, TF_REPEAT_GUARD*, TF_REASONING_*,
+#            TF_TOOL_CALL_* and TF_KPROF* variable goes into the container (TENSORFOLD_API_KEY by name only)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
@@ -41,13 +44,14 @@ case "${1:-}" in
 esac
 for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }; done
 
-[[ "$PRESET" =~ ^(default|512k|1m-2x)$ ]] || die "PRESET is default, 512k or 1m-2x, not $PRESET"
+[[ "$PRESET" =~ ^(default|512k|1m-3x|1m-2x)$ ]] || die "PRESET is default, 512k, 1m-3x or 1m-2x, not $PRESET"
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576 (the model's window), not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
-for v in THINKING THINKING_GOVERNOR DRAFTS VISION VISION_URLS LOOP_GUARD TOOL_THINK_CLOSE BF16_NGRAM; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
-[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(minimal|low|medium|high|xhigh|max)$ ]] ||
-  die "REASONING_EFFORT is minimal, low, medium, high, xhigh or max, not $REASONING_EFFORT"
+[[ "$THINKING_GOVERNOR" =~ ^(0|1|auto)$ ]] || die "THINKING_GOVERNOR is 0, 1 or auto, not $THINKING_GOVERNOR"
+for v in THINKING DRAFTS VISION VISION_URLS LOOP_GUARD TOOL_THINK_CLOSE BF16_NGRAM SUFFIX_SPEC; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
+[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(auto|minimal|low|medium|high|xhigh|max)$ ]] ||
+  die "REASONING_EFFORT is auto, minimal, low, medium, high, xhigh or max, not $REASONING_EFFORT"
 [[ -z "$THINKING_BUDGET" || "$THINKING_BUDGET" =~ ^[1-9][0-9]*$ ]] || die "THINKING_BUDGET is a positive token count, not $THINKING_BUDGET"
 [[ -z "$THINKING_RESERVE" || "$THINKING_RESERVE" =~ ^[1-9][0-9]*$ ]] || die "THINKING_RESERVE is a positive token count, not $THINKING_RESERVE"
 [[ -z "$PROMPT_CACHE_GIB" || "$PROMPT_CACHE_GIB" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "PROMPT_CACHE_GIB is a non-negative number of GiB, not $PROMPT_CACHE_GIB"
@@ -98,14 +102,24 @@ EFF_CTX=$(arg_value --context)
 EFF_PAR=$(arg_value --parallel)
 EFF_KV=$(arg_value --kv-cache)
 EFF_CACHE=$(arg_value --prompt-cache-gib)
-EFF_D2=$DFLASH2; has_flag --no-drafts && EFF_D2=0
+EFF_D2=$DFLASH2; EFF_MTP=$MTP
+if has_flag --no-drafts; then EFF_D2=0; EFF_MTP=0; fi
+EFF_DRAFTS_LABEL=off
+if [[ "$EFF_MTP" == 1 ]]; then
+  EFF_DRAFTS_LABEL="MTP (${TF_FLASHNEXT_DRAFTS:-4})"
+elif [[ "$EFF_D2" == 1 ]]; then
+  EFF_DRAFTS_LABEL="DFlash2"
+fi
+[[ "$SUFFIX_SPEC" == 1 && "$EFF_DRAFTS_LABEL" != off ]] && EFF_DRAFTS_LABEL+=" + suffix"
+EFF_REFFORT=$(arg_value --reasoning-effort)
 EFF_TBUDGET=$(arg_value --thinking-budget)
 EFF_TRESERVE=$(arg_value --thinking-reserve)
 EFF_LGUARD=$LOOP_GUARD; has_flag --loop-guard && EFF_LGUARD=1
 EFF_TTC=$TOOL_THINK_CLOSE; has_flag --tool-think-close && EFF_TTC=1
 GOV_SUMMARY=""
-if [[ "$THINKING_GOVERNOR" == 1 || -n "$EFF_TBUDGET" || -n "$EFF_TRESERVE" || "$EFF_LGUARD" == 1 || "$EFF_TTC" == 1 ]]; then
+if [[ "$THINKING_GOVERNOR" != 0 || -n "$EFF_REFFORT" || -n "$EFF_TBUDGET" || -n "$EFF_TRESERVE" || "$EFF_LGUARD" == 1 || "$EFF_TTC" == 1 ]]; then
   _gp=()
+  [[ -n "$EFF_REFFORT" ]] && _gp+=("effort $EFF_REFFORT")
   [[ -n "$EFF_TBUDGET" ]] && _gp+=("budget $EFF_TBUDGET")
   [[ -n "$EFF_TRESERVE" ]] && _gp+=("reserve $EFF_TRESERVE")
   [[ "$EFF_LGUARD" == 1 ]] && _gp+=("loop-guard")
@@ -135,7 +149,7 @@ echo
 banner
 printf '\n%s  Mia'"'"'s TensorFold Start Script%s\n' "$M" "$R"
 printf '%s  %s · %s at once · %s-token window · %s KV · %s GiB cache · %s PLE · drafts %s%s · port %s%s\n\n' "$D" "$MODEL_LABEL" \
-  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "${EFF_CACHE:-auto}" "$( [[ "$BF16_NGRAM" == 1 ]] && echo BF16 || echo FP8 )" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )" \
+  "$EFF_PAR" "$EFF_CTX" "$EFF_KV" "${EFF_CACHE:-auto}" "$( [[ "$BF16_NGRAM" == 1 ]] && echo BF16 || echo FP8 )" "$EFF_DRAFTS_LABEL" \
   "$( [[ -n "$GOV_SUMMARY" ]] && echo " · governor ($GOV_SUMMARY)" || echo '' )" "$EFF_PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
@@ -212,7 +226,7 @@ if (( ! DRY && have_image )); then
 elif (( DRY )); then
   log "DRY_RUN: skipped container argument check (no container started)"
 fi
-need_gib=${MEM_NEED_GIB:-$(mem_need_gib "$EFF_CTX" "$EFF_PAR" "$EFF_KV" "$EFF_D2")}
+need_gib=${MEM_NEED_GIB:-$(mem_need_gib "$EFF_CTX" "$EFF_PAR" "$EFF_KV" "$EFF_D2" "$EFF_MTP")}
 total_ram_gb=$(awk '/^MemTotal:/ {print int($2 / 1048576)}' /proc/meminfo)
 avail_gb=$(awk '/^MemAvailable:/ {print int($2 / 1048576)}' /proc/meminfo)   # not free(1): its row labels are translated
 est_avail_gb=$avail_gb
@@ -366,7 +380,7 @@ ENV_ARGS=()
 while IFS='=' read -r name _; do
   [[ "$name" == TENSORFOLD_API_KEY ]] && continue
   ENV_ARGS+=(-e "$name=${!name}")
-done < <(env | grep -E '^(TENSORFOLD|TF_FLASHNEXT|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_KPROF(_[A-Z0-9_]+)?=' || true)
+done < <(env | grep -E '^(TENSORFOLD|TF_FLASHNEXT|TF_QWEN4|TF_THINK|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_(KPROF|REPEAT_GUARD)(_[A-Z0-9_]+)?=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
 step 3 "Launch: container $CONTAINER_NAME"
@@ -407,7 +421,7 @@ if [[ "${FOREGROUND:-0}" == 1 ]]; then
   exit "$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null || echo 1)"
 fi
 
-step 4 "Loading: ~$WEIGHTS_GIB GiB of weights and the $(drafts_label) drafter"
+step 4 "Loading: ~$WEIGHTS_GIB GiB of weights (drafts: $EFF_DRAFTS_LABEL)"
 NOISE='^\s*$|^=+$|^== PyTorch ==|^NVIDIA Release|Copyright|All rights reserved|PyTorch Version|Various files include|NOTE: CUDA Forward|Using CUDA|cuda-compatibility|Container image|^\[tensorfold\] [^ ]+ "GET /(health|v1/models|models|metrics|stats|slots)[ ?]'
 docker logs -f "$CONTAINER_NAME" > >(grep --line-buffered -v -E "$NOISE" | sed -u "s/^/  ${D}│${R} /") 2>&1 &
 LOGS_PID=$!
@@ -463,8 +477,11 @@ printf '    API      http://%s:%s/v1   (model: %s)\n' "${IP:-<spark-address>}" "
 printf '    Loaded   in %ss · %s GiB was free\n' "$LOADED_S" "$avail_gb"
 printf '    Model    %s (%s)\n' "$SERVE_MODEL_HOST_DIR" "$QUANT_LABEL"
 printf '    Window   %s tokens · %s at once · %s KV · %s GiB cache · drafts %s\n' \
-  "$EFF_CTX" "$EFF_PAR" "$EFF_KV" "${EFF_CACHE:-auto}" "$( [[ "$EFF_D2" == 1 ]] && echo DFlash2 || echo off )"
-[[ -z "$GOV_SUMMARY" ]] || printf '    Governor %s%s\n' "$( [[ "$THINKING_GOVERNOR" == 1 ]] && echo 'on · ' || echo '' )" "$GOV_SUMMARY"
+  "$EFF_CTX" "$EFF_PAR" "$EFF_KV" "${EFF_CACHE:-auto}" "$EFF_DRAFTS_LABEL"
+_gov_mode=""
+[[ "$THINKING_GOVERNOR" == 1 ]] && _gov_mode='on · '
+[[ "$THINKING_GOVERNOR" == auto ]] && _gov_mode='auto · '
+[[ -z "$GOV_SUMMARY" ]] || printf '    Governor %s%s\n' "$_gov_mode" "$GOV_SUMMARY"
 printf '    Logs     docker logs -f %s\n' "$CONTAINER_NAME"
 printf '    Restart  ./start.sh restart\n'
 printf '    Stop     ./stop.sh\n\n'

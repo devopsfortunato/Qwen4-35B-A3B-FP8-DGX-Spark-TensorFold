@@ -5,11 +5,12 @@
 #      built from TensorFold (TF_REPO at TF_REF) plus patches/*.patch with Zig (kernels embedded for sm_121),
 #      libtfgrammar.so over xgrammar v0.2.8, JPEG/WebP decoders (libjpeg-turbo 3.1.4.1, libwebp 1.6.0), and
 #      libcublasLt.so.13 (CUDA EULA Attachment A). Pulls PREBUILT_IMAGE when set (unless BUILD_LOCAL=1 or --rebuild).
-#   3. the target checkpoint in MODEL_DIR (Qwen/Qwen4-35B-A3B-FP8 @ pinned revision) and DFlash2 drafter in DRAFTER_DIR
-#      (RadixArk/Qwen4-35B-A3B-Dflash2 @ pinned revision), fetched by scripts/fetch.sh when incomplete. Validates
-#      config.json, model.safetensors.index.json, tokenizer-compat/*, dflash_config, and verifies SHA-256 of all 33
-#      shards, tiktoken.model, tokenizer-compat/tokenizer.json, and DFlash2 model.safetensors. The stamp is kept in
-#      STATE_DIR by size and mtime, so later runs skip re-hashing unchanged files.
+#   3. the target checkpoint in MODEL_DIR (Qwen/Qwen4-35B-A3B-FP8 @ pinned 1207 MTP revision) and, only when
+#      DRAFTER=dflash2, the opt-in DFlash2 drafter in DRAFTER_DIR (RadixArk/Qwen4-35B-A3B-Dflash2 @ pinned revision),
+#      fetched by scripts/fetch.sh when incomplete. Validates config.json, model.safetensors.index.json,
+#      tokenizer-compat/* (and dflash_config when DRAFTER=dflash2), and verifies SHA-256 of all 33 shards,
+#      tiktoken.model, tokenizer-compat/tokenizer.json (plus DFlash2 model.safetensors when DRAFTER=dflash2).
+#      The stamp is kept in STATE_DIR by size and mtime, so later runs skip re-hashing unchanged files.
 # ./start.sh runs this by itself when needed. Safe to re-run: every step skips work that is already done.
 # Pass --rebuild to rebuild the image from scratch, --rehash to hash the weights again.
 set -euo pipefail
@@ -45,7 +46,7 @@ elif ! nvidia-smi -L >/dev/null 2>&1; then warn "nvidia-smi failed: is the NVIDI
 docker info 2>/dev/null | grep -qi nvidia || warn "docker does not list an nvidia runtime; --gpus all may fail"
 
 PATCHES_HASH=$(image_hash)
-EXPECTED_PATCHES=17
+EXPECTED_PATCHES=22
 shopt -s nullglob
 _patch_files=(patches/*.patch)
 shopt -u nullglob
@@ -165,7 +166,7 @@ ARG TF_REF
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
-ARG EXPECTED_PATCHES=17
+ARG EXPECTED_PATCHES=22
 COPY patches /opt/tf-patches
 RUN cd /tensorfold && applied=0 && \
     for p in $(LC_ALL=C ls /opt/tf-patches/*.patch); do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; applied=$((applied + 1)); done && \

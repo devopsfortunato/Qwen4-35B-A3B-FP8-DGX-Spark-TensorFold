@@ -18,7 +18,7 @@ import uuid
 from typing import Any
 
 TOOL_NAME = "generate_aibom.py"
-TOOL_VERSION = "1.1.0"
+TOOL_VERSION = "1.2.0"
 REPO_GROUP = "devopsfortunato"
 REPO_NAME = "Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold"
 REPO_URL = f"https://github.com/{REPO_GROUP}/{REPO_NAME}"
@@ -317,7 +317,7 @@ def build_aibom(
         "name": model_repo.split("/", 1)[1],
         "version": model_rev,
         "purl": f"pkg:huggingface/{model_repo}@{model_rev}",
-        "description": "Qwen4-35B-A3B-FP8 hybrid Gated DeltaNet + GQA MoE target checkpoint (mounted read-only at /models/qwen4; not bundled in image).",
+        "description": "Qwen4-35B-A3B-FP8 (1207 MTP) hybrid Gated DeltaNet + GQA MoE target checkpoint with embedded 2B MTP default drafter (mounted read-only at /models/qwen4; not bundled in image).",
         "licenses": [{"license": {"id": "Apache-2.0"}}],
         "externalReferences": [
             {"type": "vcs", "url": f"https://huggingface.co/{model_repo}/tree/{model_rev}"},
@@ -344,6 +344,7 @@ def build_aibom(
         "properties": [
             {"name": "ai:mount_mode", "value": "host-readonly-volume"},
             {"name": "ai:container_mount", "value": "/models/qwen4"},
+            {"name": "ai:default_drafter", "value": "embedded-1207-mtp (TF_FLASHNEXT_DRAFTS=4)"},
         ],
     }
 
@@ -452,7 +453,7 @@ def build_aibom(
         "name": drafter_repo.split("/", 1)[1],
         "version": drafter_rev,
         "purl": f"pkg:huggingface/{drafter_repo}@{drafter_rev}",
-        "description": "DFlash2 block-diffusion speculative draft model for Qwen4-35B-A3B (mounted read-only at /models/draft; target verifies bit-exact).",
+        "description": "Opt-in fallback DFlash2 block-diffusion speculative draft model for Qwen4-35B-A3B (used only when DRAFTER=dflash2; mounted read-only at /models/draft; target verifies bit-exact).",
         "externalReferences": [
             {"type": "vcs", "url": f"https://huggingface.co/{drafter_repo}/tree/{drafter_rev}"},
             {"type": "model-card", "url": f"https://huggingface.co/{drafter_repo}"},
@@ -478,10 +479,11 @@ def build_aibom(
         "properties": [
             {"name": "ai:mount_mode", "value": "host-readonly-volume"},
             {"name": "ai:container_mount", "value": "/models/draft"},
+            {"name": "ai:default_enabled", "value": "false"},
         ],
     }
 
-    # 4. Engine: TensorFold + 14 patches (pedigree.patches + file sub-components with SHA-256)
+    # 4. Engine: TensorFold + sequential patches (pedigree.patches + file sub-components with SHA-256)
     tf_repo_clean = tf_repo[:-4] if tf_repo.endswith(".git") else tf_repo
     pedigree_patches: list[dict[str, Any]] = []
     patch_file_components: list[dict[str, Any]] = []
@@ -755,7 +757,7 @@ def build_aibom(
                 "name": REPO_NAME,
                 "version": version,
                 "purl": f"pkg:github/{REPO_GROUP}/{REPO_NAME}@{version}",
-                "description": "DGX Spark (GB10 sm_121) serving recipe for Qwen4-35B-A3B-FP8 + BF16 n-gram PLE + DFlash2 on patched TensorFold.",
+                "description": "DGX Spark (GB10 sm_121) serving recipe for Qwen4-35B-A3B-FP8 (1207 embedded MTP) + BF16 n-gram PLE (+ opt-in DFlash2 fallback) on patched TensorFold.",
                 "licenses": [{"license": {"id": "Apache-2.0"}}],
                 "externalReferences": [
                     {"type": "vcs", "url": REPO_URL},

@@ -1,0 +1,593 @@
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index 87f8fc6b..4cf99bfd 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -582,6 +582,8 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
+     out[i] = p >= first && p < first + local ? p - first : local;
+ }
+ 
++#include "flashnext_qsa_select_cl.cuh"
++
+ #include "flashnext_gdn_tpr.cuh"
+ 
+ // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
+diff --git a/zig/kernels/cuda/flashnext_qsa_select_cl.cuh b/zig/kernels/cuda/flashnext_qsa_select_cl.cuh
+new file mode 100644
+index 00000000..fa9e3f8b
+--- /dev/null
++++ b/zig/kernels/cuda/flashnext_qsa_select_cl.cuh
+@@ -0,0 +1,140 @@
++// fn_qsa_select over a cluster of CTAs a row, histograms added through DSMEM: integer counts, so its exact bytes.
++#include <cooperative_groups.h>
++
++constexpr int kQsaClMax = 8;  // CTAs a cluster (the portable maximum)
++
++// A radix pass's histogram of the slice's keys under the cut so far: one shared add a warp a distinct bin.
++__device__ __forceinline__ void fn_qsa_hist_slice(const float* row, int lo, int hi, int p, uint32_t cut, int* hist) {
++    const int shift = 24 - 8 * p, lane = threadIdx.x & 31;
++    constexpr int U = 8;  // a thread's keys in flight before their adds
++    for (int b0 = lo; b0 < hi; b0 += U * blockDim.x) {
++        float v[U];
++#pragma unroll
++        for (int u = 0; u < U; ++u) {
++            const int b = b0 + u * blockDim.x + threadIdx.x;
++            v[u] = b < hi ? row[b] : 0.0f;
++        }
++#pragma unroll
++        for (int u = 0; u < U; ++u) {
++            const int b = b0 + u * blockDim.x + threadIdx.x;
++            const uint32_t k = fn_qsa_key(v[u]);
++            const bool in = b < hi && (p == 0 || (k >> (shift + 8)) == (cut >> (shift + 8)));
++            const unsigned act = __ballot_sync(0xffffffffu, in);
++            if (in) {
++                const int d = static_cast<int>((k >> shift) & 0xFF);
++                const unsigned peers = __match_any_sync(act, d);
++                if (lane == __ffs(peers) - 1) atomicAdd(&hist[d], __popc(peers));
++            }
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_cl(const float* sc, const int* pos0, int* ids,
++                                                                    int* nkr, int* spr, int nb, int idw, int top,
++                                                                    int ratio) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    namespace cg = cooperative_groups;
++    cg::cluster_group cl = cg::this_cluster();
++    __shared__ int hist[2][256];
++    __shared__ int tot[256];
++    __shared__ int warp_sums[32];
++    __shared__ int ex[2];  // this CTA's keys above the cut and equal to it, read by the cluster
++    __shared__ uint32_t cut_s;
++    __shared__ int need_s;
++    const int CL = static_cast<int>(cl.num_blocks()), rank = static_cast<int>(cl.block_rank());
++    const int r = blockIdx.y;
++    const int end = *pos0 + r + 1;
++    const int complete = end / ratio;
++    if (complete <= top) {  // the whole cluster leaves together: no barrier waits on a CTA that left
++        if (rank == 0 && threadIdx.x == 0) {
++            nkr[r] = end;
++            spr[r] = 0;
++        }
++        return;
++    }
++    const float* row = sc + static_cast<long long>(r) * nb;
++    int* out = ids + static_cast<long long>(r) * idw;
++    const int per = (complete + CL - 1) / CL;
++    const int lo = min(complete, rank * per), hi = min(complete, lo + per);
++    uint32_t cut = 0;
++    int need = top;
++    for (int p = 0; p < 4; ++p) {
++        int* h = hist[p & 1];
++        for (int i = threadIdx.x; i < 256; i += blockDim.x) h[i] = 0;
++        __syncthreads();
++        fn_qsa_hist_slice(row, lo, hi, p, cut, h);
++        cl.sync();  // every slice's histogram is in; the last pass's other buffer is no longer read
++        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
++            int sum = 0;
++            for (int x = 0; x < CL; ++x) sum += cl.map_shared_rank(h, x)[i];
++            tot[i] = sum;
++        }
++        __syncthreads();
++        if (threadIdx.x < 32) fn_qsa_bin_cut(tot, need, cut, 24 - 8 * p, &cut_s, &need_s);
++        __syncthreads();
++        cut = cut_s;
++        need = need_s;
++        __syncthreads();
++    }
++    // the slice's warp runs, as fn_qsa_select splits a whole row
++    const int lane = threadIdx.x & 31;
++    const int warps = static_cast<int>(blockDim.x) >> 5, warp = threadIdx.x >> 5;
++    const int steps = (hi - lo + 32 * warps - 1) / (32 * warps);
++    const int w0 = lo + warp * steps * 32;
++    const unsigned below = (1u << lane) - 1u;
++    int na = 0, ne = 0;
++    for (int st = 0; st < steps; ++st) {
++        const int b = w0 + st * 32 + lane;
++        const uint32_t k = b < hi ? fn_qsa_key(row[b]) : 0u;
++        na += __popc(__ballot_sync(0xffffffffu, b < hi && k > cut));
++        ne += __popc(__ballot_sync(0xffffffffu, b < hi && k == cut));
++    }
++    int ne_cta = 0, na_cta = 0;
++    const int eq_in = __shfl_sync(0xffffffffu, fn_block_scan(lane == 0 ? ne : 0, warp_sums, &ne_cta), 0) - ne;
++    fn_block_scan(lane == 0 ? na : 0, warp_sums, &na_cta);
++    if (threadIdx.x == 0) {
++        ex[0] = na_cta;
++        ex[1] = ne_cta;
++    }
++    cl.sync();
++    int eq_before = 0, place_before = 0;  // the slices before this one: equal keys, and picks
++    for (int x = 0; x < rank; ++x) {
++        const int* rx = cl.map_shared_rank(ex, x);
++        const int xa = rx[0], xe = rx[1];
++        place_before += xa + max(0, min(xe, need - eq_before));
++        eq_before += xe;
++    }
++    cl.sync();  // no distributed shared memory read after this: CTAs may leave
++    const int take = max(0, min(ne, need - (eq_before + eq_in)));
++    const int mine = na + take;
++    int total = 0;
++    int place =
++        place_before + __shfl_sync(0xffffffffu, fn_block_scan(lane == 0 ? mine : 0, warp_sums, &total), 0) - mine;
++    int eq_seen = 0;
++    for (int st = 0; st < steps; ++st) {
++        const int b = w0 + st * 32 + lane;
++        const uint32_t k = b < hi ? fn_qsa_key(row[b]) : 0u;
++        const unsigned eq = __ballot_sync(0xffffffffu, b < hi && k == cut);
++        const bool chosen = b < hi && (k > cut || (k == cut && eq_seen + __popc(eq & below) < take));
++        const unsigned ch = __ballot_sync(0xffffffffu, chosen);
++        if (chosen) {
++            const int at = place + __popc(ch & below);
++            for (int j = 0; j < ratio; ++j) out[at * ratio + j] = b * ratio + j;
++        }
++        place += __popc(ch);
++        eq_seen += __popc(eq);
++    }
++    if (rank == 0) {
++        if (threadIdx.x < ratio) {
++            const int tail = ratio * complete + threadIdx.x;
++            if (tail < end) out[top * ratio + threadIdx.x] = tail;
++        }
++        if (threadIdx.x == 0) {
++            nkr[r] = top * ratio + end - ratio * complete;
++            spr[r] = 1;
++        }
++    }
++#else
++    __trap();  // launched only on sm_90 and later (clusters)
++#endif
++}
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 14243e4d..584abefd 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -415,17 +415,7 @@ pub fn Pass(comptime Tri: type) type {
+                     const sel = r0 - g0; // this block's rows in the selection buffers
+                     // rows past `top` complete blocks score theirs; _scores leaves the rest, so skip it when none is
+                     if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, @min(nb, cdiv(ends, ratio)), pg);
+-                    var a: cuda.Args = .{};
+-                    a.add(self.seq.scores);
+-                    a.add(pos);
+-                    a.add(s.qids + sel * idw * 4);
+-                    a.add(s.qnk + sel * 4);
+-                    a.add(s.qspr + sel * 4);
+-                    a.add(cint(nb));
+-                    a.add(cint(idw));
+-                    a.add(cint(top));
+-                    a.add(cint(ratio));
+-                    try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, self.stream, &a);
++                    try @import("cuda_qsa_select.zig").run(self, m, ends, pos, s.qids + sel * idw * 4, s.qnk + sel * 4, s.qspr + sel * 4, nb);
+                     if (!fused) {
+                         const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                         if (fp8) {
+diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
+index b0dbe50c..99e3f0da 100644
+--- a/zig/src/families/flashnext/cuda_batch_kernels.zig
++++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
+@@ -108,6 +108,8 @@ pub const Kernels = struct {
+     /// Each sparse row's top blocks (attention._select / _select_tiles), native.
+     select: cuda.Function,
+     select_lanes: cuda.Function,
++    /// fn_qsa_select over a cluster of CTAs a row (sm_90 on): a few long rows, the same ids.
++    select_cl: ?cuda.Function,
+ 
+     pub fn load(d: *const cuda.Driver) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+@@ -150,6 +152,7 @@ pub const Kernels = struct {
+         k.shift = try k.batch.function("fn_shift_window");
+         k.select = try k.batch.function("fn_qsa_select");
+         k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
++        k.select_cl = if (try d.currentCapability() >= 90) try k.batch.function("fn_qsa_select_cl") else null;
+         k.gdn = try Gdn.load(k.batch, "");
+         k.gdn_h8 = try Gdn.load(k.batch, "_h8");
+         k.front_log = try k.batch.function("fn_gdn_front_log");
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 48d82bbf..e8eee42a 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -37,6 +37,8 @@ pub fn Namespace(comptime Tri: type) type {
+         pub const snap_bytes = snaps.bytes;
+         pub const snap_repeat_min: u32 = 16;
+         pub const snap_intermediate = snap.ladder;
++        /// Arbitrary-row snapshots with lookahead 1 cut learned prefix forks at part - 1 so later requests resume.
++        pub const snap_fork = true;
+         pub const snap_save = snaps.save;
+         pub const snap_restore = snaps.restore;
+         pub const snap_drop = snaps.drop;
+diff --git a/zig/src/families/flashnext/cuda_launch.zig b/zig/src/families/flashnext/cuda_launch.zig
+index dc90d910..a73da035 100644
+--- a/zig/src/families/flashnext/cuda_launch.zig
++++ b/zig/src/families/flashnext/cuda_launch.zig
+@@ -597,4 +597,5 @@ pub const dflash = @import("cuda_dflash.zig");
+ test {
+     _ = @import("cuda_score.zig").CapabilityCases(native.Cuda);
+     _ = dflash;
++    _ = @import("cuda_qsa_select.zig");
+ }
+diff --git a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+index 7d263fc8..f5ea895c 100644
+--- a/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
++++ b/zig/src/families/flashnext/cuda_mtp_prefill_test.zig
+@@ -66,6 +66,7 @@ test "Flash Next MTP lean prefill: cache bytes match while attention output pois
+     driver.api.cuLaunchKernel = CacheTri.launch;
+     var k: B.Kernels = undefined;
+     k.select = .{ .d = &driver, .handle = @ptrFromInt(1) };
++    k.select_cl = null;
+     var s: B.Scratch = undefined;
+     s.inv = 0;
+     s.dummy = 0;
+diff --git a/zig/src/families/flashnext/cuda_paging_batch_test.zig b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+index aae9cfbb..56113770 100644
+--- a/zig/src/families/flashnext/cuda_paging_batch_test.zig
++++ b/zig/src/families/flashnext/cuda_paging_batch_test.zig
+@@ -108,6 +108,7 @@ test "paged grouped prompts: every current attention route receives the sequence
+     k.tiles.fact_fold = fun(&driver, 2);
+     k.lane = fun(&driver, 3);
+     k.select = fun(&driver, 4);
++    k.select_cl = null;
+     var s: B.Scratch = undefined;
+     s.mixed = 0x100000000;
+     s.xsm = 0x200000000;
+diff --git a/zig/src/families/flashnext/cuda_qsa_select.zig b/zig/src/families/flashnext/cuda_qsa_select.zig
+new file mode 100644
+index 00000000..5e73e928
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_qsa_select.zig
+@@ -0,0 +1,66 @@
++//! Top-block selection a CTA a row, or a cluster of CTAs a row for a few long rows: the same bytes.
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++
++/// CTAs a cluster a row (fn_qsa_select_cl's kQsaClMax).
++pub const cluster: u32 = 8;
++/// Rows a launch at most for an 8-CTA cluster (m <= 5 -> up to 5 * 8 = 40 CTAs = 1 wave on GB10's 48 SMs;
++/// covers both m=1 undrafted and m=5 embedded MTP DRAFTS=4).
++pub const cluster_rows: usize = 5;
++/// Complete blocks a row from which the cluster form pays on GB10 (128K tokens at ratio 4).
++pub const cluster_blocks: usize = 32768;
++
++fn cint(v: usize) c_int {
++    return @intCast(v);
++}
++
++/// Cluster width for `m` rows whose last row ends at `ends`, or null for one CTA a row.
++pub fn clusterWidth(m: usize, ends: usize) ?u32 {
++    if (m == 0 or m > cluster_rows or ends / wt.index_ratio < cluster_blocks) return null;
++    return cluster;
++}
++
++/// Whether `m` rows whose last row ends at `ends` take the cluster form.
++pub fn clustered(m: usize, ends: usize) bool {
++    return clusterWidth(m, ends) != null;
++}
++
++/// `m` rows' selections from `scores` into the pass's id, count and flag rows.
++pub fn run(self: anytype, m: usize, ends: usize, pos: u64, ids: u64, nkr: u64, spr: u64, nb: usize) !void {
++    var a: cuda.Args = .{};
++    a.add(self.seq.scores);
++    a.add(pos);
++    a.add(ids);
++    a.add(nkr);
++    a.add(spr);
++    a.add(cint(nb));
++    a.add(cint(wt.index_idw));
++    a.add(cint(wt.index_top));
++    a.add(cint(wt.index_ratio));
++    const rows: u32 = @intCast(m);
++    if (self.k.select_cl) |f| if (clusterWidth(m, ends)) |cw| {
++        const cfg: cuda.launch.Config = .{
++            .grid = .{ .x = cw, .y = rows },
++            .block = .{ .x = 1024 },
++            .cluster = .{ .x = cw },
++        };
++        return cuda.launch.launch(f, cfg, self.stream, &a);
++    };
++    try cuda.launch.launch(self.k.select, .{ .grid = .{ .x = rows }, .block = .{ .x = 1024 } }, self.stream, &a);
++}
++
++test "the cluster form takes few rows over long contexts only" {
++    try std.testing.expectEqual(@as(?u32, 8), clusterWidth(1, 1_000_000));
++    try std.testing.expectEqual(@as(?u32, 8), clusterWidth(3, 4 * 32768));
++    try std.testing.expectEqual(@as(?u32, 8), clusterWidth(5, 4 * 32768));
++    try std.testing.expectEqual(@as(?u32, null), clusterWidth(6, 4 * 32768));
++    try std.testing.expectEqual(@as(?u32, null), clusterWidth(8, 4 * 32768));
++    try std.testing.expectEqual(@as(?u32, null), clusterWidth(3, 4 * 32768 - 1));
++    try std.testing.expectEqual(@as(?u32, null), clusterWidth(5, 4 * 32768 - 1));
++    try std.testing.expectEqual(@as(?u32, null), clusterWidth(9, 1_000_000));
++    try std.testing.expect(clustered(1, 1_000_000));
++    try std.testing.expect(clustered(5, 4 * 32768));
++    try std.testing.expect(!clustered(6, 4 * 32768));
++    try std.testing.expect(!clustered(8, 4 * 32768));
++}
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 9ea2a915..ea4568fa 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -6,7 +6,6 @@ const api = @import("engine_api");
+ const lanes = @import("lanes");
+ const nemotron = @import("nemotron");
+ const family_memory = @import("cuda_family_memory.zig");
+-const pool = family_memory.pool;
+ const family_options = @import("cuda_options.zig");
+ pub const follow = @import("cuda_follow.zig").follow;
+ const lfm2 = @import("lfm2.zig");
+@@ -267,7 +266,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     };
+     const witness = if (cuda_witness.wanted(F, o)) try cuda_witness.openOrFailed(gpa, io, o.dir, kernels) else null; // before the load
+     defer cuda_witness.release(witness);
+-    const before = try pool(a, io, &g.ctx, problem) orelse return null;
++    const before = try family_memory.poolSettled(a, io, &g.ctx, problem) orelse return null;
+     // a family split over hosts holds only its rank's share (GLM-5.3-Flash's TP)
+     const weights = try family_memory.weights(F, a, io, o, problem) orelse return null;
+     const held0 = cuda.usage(false).device;
+diff --git a/zig/src/native/cuda_family_memory.zig b/zig/src/native/cuda_family_memory.zig
+index d6e0ecf1..4970a11f 100644
+--- a/zig/src/native/cuda_family_memory.zig
++++ b/zig/src/native/cuda_family_memory.zig
+@@ -14,35 +14,70 @@ pub fn pool(a: Allocator, io: std.Io, ctx: *const cuda.Context, problem: *[]cons
+ pub fn poolCached(a: Allocator, io: std.Io, ctx: *const cuda.Context, cached: u64, problem: *[]const u8) !?budget.Pool {
+     return poolForCached(@import("sys").windows, Sources, a, io, ctx, cached, problem);
+ }
++/// A cold open's pool before its load: unified Linux waits for an earlier process's release to settle (#7189).
++pub fn poolSettled(a: Allocator, io: std.Io, ctx: *const cuda.Context, problem: *[]const u8) !?budget.Pool {
++    return poolSettledFor(@import("sys").windows, Sources, a, io, ctx, problem);
++}
+ const Sources = struct {
+     pub const procText = budget.procText;
+     pub const env = getenv;
++    /// Between a pool's readings while its host's free figure still climbs.
++    pub fn settle(io: std.Io) void {
++        std.Io.sleep(io, .fromMilliseconds(settle_interval_ms), .awake) catch {};
++    }
+ };
+ /// The served pool decision with only the OS and host probes supplied by a fixture.
+ pub fn poolFor(comptime windows: bool, comptime Host: type, a: Allocator, io: std.Io, ctx: *const cuda.Context, problem: *[]const u8) !?budget.Pool {
+     return poolForCached(windows, Host, a, io, ctx, 0, problem);
+ }
+ pub fn poolForCached(comptime windows: bool, comptime Host: type, a: Allocator, io: std.Io, ctx: *const cuda.Context, cached: u64, problem: *[]const u8) !?budget.Pool {
++    return poolWith(windows, Host, false, a, io, ctx, cached, problem);
++}
++/// `poolSettled` over a fixture, whose `settle` stands in for the wait between readings.
++pub fn poolSettledFor(comptime windows: bool, comptime Host: type, a: Allocator, io: std.Io, ctx: *const cuda.Context, problem: *[]const u8) !?budget.Pool {
++    return poolWith(windows, Host, true, a, io, ctx, 0, problem);
++}
++/// One reading, or with `wait` the settled one; only a unified Linux host that counts procfs probes or sleeps.
++fn poolWith(comptime windows: bool, comptime Host: type, comptime wait: bool, a: Allocator, io: std.Io, ctx: *const cuda.Context, cached: u64, problem: *[]const u8) !?budget.Pool {
+     const unified = (try ctx.attribute(.integrated)) != 0;
+-    const card = try ctx.memInfo();
++    var card = try ctx.memInfo();
+     const counts_text = Host.env("TENSORFOLD_UNIFIED_HOST_COUNTS");
+     const wsl_pool = budget.wslPool(counts_text, Host.env("WSL_DISTRO_NAME")) catch {
+         problem.* = try @import("sys").environment.describe(a, "TENSORFOLD_UNIFIED_HOST_COUNTS", counts_text.?);
+         return null;
+     };
+     const host_counts = budget.hostCounts(unified, windows, wsl_pool);
+-    const text = if (host_counts) Host.procText(a, io, "/proc/meminfo") else null;
+-    defer if (text) |bytes| a.free(bytes);
+-    // read after MemAvailable, which the lists drain into: a page moving in between is missed, not counted twice
+-    const zones = if (host_counts) Host.procText(a, io, "/proc/zoneinfo") else null;
+-    defer if (zones) |bytes| a.free(bytes);
+-    const measured = budget.counts(host_counts, .{ .total = card.total, .available = card.free }, text) catch {
+-        problem.* = "cannot read or parse /proc/meminfo's MemTotal and MemAvailable; refusing CUDA unified-memory admission";
+-        return null;
+-    };
+-    const available = budget.counting(measured, zones);
+-    const free = budget.boundFree(host_counts, available.available, card.free, cached);
+-    const total = available.total;
++    var measured: budget.MemInfo = .{ .total = card.total, .available = card.free };
++    var counted = measured;
++    if (host_counts) {
++        var host = hostCounted(Host, a, io, .{ .total = card.total, .available = card.free }) catch {
++            problem.* = "cannot read or parse /proc/meminfo's MemTotal and MemAvailable; refusing CUDA unified-memory admission";
++            return null;
++        };
++        if (wait) {
++            std.log.info("the CUDA host reads {d:.2} GiB free", .{toGib(host.counted.available)});
++            // a rising reading is the previous server still releasing its memory (#7189): wait for it to settle
++            var waited: u64 = 0;
++            while (waited < settle_ms) : (waited += settle_interval_ms) {
++                Host.settle(io);
++                card = try ctx.memInfo();
++                const next = hostCounted(Host, a, io, .{ .total = card.total, .available = card.free }) catch {
++                    problem.* = "cannot read or parse /proc/meminfo's MemTotal and MemAvailable; refusing CUDA unified-memory admission";
++                    return null;
++                };
++                std.log.info("the CUDA host reads {d:.2} GiB free", .{toGib(next.counted.available)});
++                if (next.counted.available <= host.counted.available +| settle_within) {
++                    host = next;
++                    break;
++                }
++                host = next;
++            }
++        }
++        measured = host.measured;
++        counted = host.counted;
++    }
++    const free = budget.boundFree(host_counts, counted.available, card.free, cached);
++    const total = counted.total;
+     const reserve = budget.reserveBytes(Host.env("TENSORFOLD_MEMORY_RESERVE_GIB"), total, unified) catch {
+         problem.* = try std.fmt.allocPrint(a, "TENSORFOLD_MEMORY_RESERVE_GIB={s}: a number of GiB from {d} to the memory's size", .{ Host.env("TENSORFOLD_MEMORY_RESERVE_GIB").?, budget.floor(unified).least });
+         return null;
+@@ -54,6 +89,21 @@ pub fn poolForCached(comptime windows: bool, comptime Host: type, a: Allocator,
+     return .{ .free = free, .total = total, .reserve = reserve, .limit = limit, .unified = unified, .parked = free -| measured.available };
+ }
+ 
++// a restart's previous server returns memory over tens of seconds (#7189)
++const settle_interval_ms: u64 = 2_000;
++const settle_within: u64 = 512 << 20;
++const settle_ms: u64 = 30_000;
++
++/// The host's own counts, MemAvailable then its parked pages (a page moving in between is missed, not counted twice).
++fn hostCounted(comptime Host: type, a: Allocator, io: std.Io, card: budget.MemInfo) error{HostMemoryUnavailable}!struct { measured: budget.MemInfo, counted: budget.MemInfo } {
++    const text = Host.procText(a, io, "/proc/meminfo") orelse return error.HostMemoryUnavailable;
++    defer a.free(text);
++    const zones = Host.procText(a, io, "/proc/zoneinfo");
++    defer if (zones) |bytes| a.free(bytes);
++    const measured = try budget.counts(true, card, text);
++    return .{ .measured = measured, .counted = budget.counting(measured, zones) };
++}
++
+ /// `F`'s weight bytes on this rank: tensors or files, a split's share, a tower beside; null if tensors are unreadable.
+ pub fn weights(comptime F: type, a: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?u64 {
+     // a family that counts some formats by tensor (`textWeightBytes`, null for the rest) before the files
+diff --git a/zig/src/native/cuda_family_memory_test.zig b/zig/src/native/cuda_family_memory_test.zig
+index e973d7cc..91ffce48 100644
+--- a/zig/src/native/cuda_family_memory_test.zig
++++ b/zig/src/native/cuda_family_memory_test.zig
+@@ -2,6 +2,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const poolFor = @import("cuda_family_memory.zig").poolFor;
+ const poolForCached = @import("cuda_family_memory.zig").poolForCached;
++const poolSettledFor = @import("cuda_family_memory.zig").poolSettledFor;
+ const toGib = @import("cuda_family_memory.zig").toGib;
+ const cacheBytes = @import("cuda_memory.zig").cacheBytes;
+ const t = std.testing;
+@@ -13,6 +14,7 @@ const Fake = struct {
+     var zones: ?[]const u8 = null;
+     var probes: usize = 0;
+     var zone_probes: usize = 0;
++    var settles: usize = 0;
+     var reserve: ?[:0]const u8 = null; // TENSORFOLD_MEMORY_RESERVE_GIB
+     fn attribute(out: *c_int, _: cuda.abi.DeviceAttribute, _: c_int) callconv(.c) cuda.abi.Result {
+         out.* = integrated;
+@@ -24,13 +26,18 @@ const Fake = struct {
+         free.* = card_free;
+         return 0;
+     }
++    var script: []const ?[]const u8 = &.{}; // when set, the next meminfo probes read these, then `text`
++    pub fn settle(_: std.Io) void {
++        settles += 1;
++    }
+     pub fn procText(a: std.mem.Allocator, _: std.Io, path: []const u8) ?[]u8 {
+         if (std.mem.eql(u8, path, "/proc/zoneinfo")) {
+             zone_probes += 1;
+             return a.dupe(u8, zones orelse return null) catch null;
+         }
+         probes += 1;
+-        return a.dupe(u8, text orelse return null) catch null;
++        const body = if (probes <= script.len) script[probes - 1] else text;
++        return a.dupe(u8, body orelse return null) catch null;
+     }
+     var host_counts: ?[:0]const u8 = null;
+     var wsl_distro: ?[:0]const u8 = null;
+@@ -264,3 +271,69 @@ test "Windows pool: WSL2 reads it too, TENSORFOLD_UNIFIED_HOST_COUNTS takes only
+     Fake.host_counts = null;
+     try t.expectEqual(@as(u64, 24 << 30), (try poolFor(false, Fake, arena.allocator(), t.io, &ctx, &problem)).?.free);
+ }
++
++test "Windows pool: only a cold open waits for a restart still releasing host memory" {
++    var driver: cuda.Driver = undefined;
++    const ctx = unifiedCtx(&driver);
++    var problem: []const u8 = "";
++    const g: u64 = 1 << 30;
++    Fake.missing = false;
++    Fake.integrated = 1;
++    Fake.zones = null;
++    Fake.card_free = 128 << 30;
++    defer Fake.card_free = 40 << 30;
++    Fake.probes = 0;
++    Fake.settles = 0;
++    defer Fake.script = &.{};
++    Fake.script = &.{
++        "MemTotal: 134217728 kB\nMemAvailable: 16777216 kB\n",
++        "MemTotal: 134217728 kB\nMemAvailable: 25165824 kB\n",
++        "MemTotal: 134217728 kB\nMemAvailable: 25165824 kB\n",
++    };
++    // post-load and live probes keep the immediate reading
++    var pool = (try poolFor(false, Fake, t.allocator, t.io, &ctx, &problem)).?;
++    try t.expectEqual(16 * g, pool.free);
++    try t.expectEqual(@as(usize, 1), Fake.probes);
++    try t.expectEqual(@as(usize, 0), Fake.settles);
++    // the previous server's memory is still coming back: cold open reads again while the figure climbs
++    Fake.probes = 0;
++    pool = (try poolSettledFor(false, Fake, t.allocator, t.io, &ctx, &problem)).?;
++    try t.expectEqual(24 * g, pool.free);
++    try t.expectEqual(@as(usize, 3), Fake.probes);
++    try t.expectEqual(@as(usize, 2), Fake.settles);
++    // a figure that falls is not a release still landing: the lower reading stands without more waiting
++    Fake.script = &.{
++        "MemTotal: 134217728 kB\nMemAvailable: 25165824 kB\n",
++        "MemTotal: 134217728 kB\nMemAvailable: 16777216 kB\n",
++    };
++    Fake.probes = 0;
++    Fake.settles = 0;
++    pool = (try poolSettledFor(false, Fake, t.allocator, t.io, &ctx, &problem)).?;
++    try t.expectEqual(16 * g, pool.free);
++    try t.expectEqual(@as(usize, 2), Fake.probes);
++    try t.expectEqual(@as(usize, 1), Fake.settles);
++}
++
++test "Windows pool: a cold open whose free figure keeps climbing is bounded, and the latest reading stands" {
++    var driver: cuda.Driver = undefined;
++    const ctx = unifiedCtx(&driver);
++    var problem: []const u8 = "";
++    const g: u64 = 1 << 30;
++    Fake.missing = false;
++    Fake.integrated = 1;
++    Fake.zones = null;
++    Fake.card_free = 128 << 30;
++    defer Fake.card_free = 40 << 30;
++    Fake.probes = 0;
++    Fake.settles = 0;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    var texts: [16]?[]const u8 = undefined;
++    for (&texts, 0..) |*body, i| body.* = try std.fmt.allocPrint(arena.allocator(), "MemTotal: 134217728 kB\nMemAvailable: {d} kB\n", .{(8 + i * 4) << 20});
++    Fake.script = &texts;
++    defer Fake.script = &.{};
++    const pool = (try poolSettledFor(false, Fake, t.allocator, t.io, &ctx, &problem)).?;
++    try t.expectEqual(68 * g, pool.free);
++    try t.expectEqual(@as(usize, 16), Fake.probes);
++    try t.expectEqual(@as(usize, 15), Fake.settles);
++}
+diff --git a/zig/src/native/cuda_snaps_test.zig b/zig/src/native/cuda_snaps_test.zig
+index 9b1ac615..af2633a9 100644
+--- a/zig/src/native/cuda_snaps_test.zig
++++ b/zig/src/native/cuda_snaps_test.zig
+@@ -87,6 +87,25 @@ test "snap fork: a family that opts in keeps where the questions part, and the n
+     try std.testing.expectEqual(@as(u32, 16), planned.from[2]);
+ }
+ 
++test "snap fork: Flash Next opts in so prompts parting mid-message resume at part - 1" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const Flash = @import("flashnext").native;
++    const rules = cacheRules(Flash);
++    try std.testing.expect(rules.fork and !rules.planned and rules.lookahead == 1);
++    // Without a rewind boundary, Req 2 learns the fork at part - 1 (1003) and Req 3 resumes there.
++    const missed = try questions(Flash, a, 4, 1000, 2, false);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 1003 }, &missed.from);
++    try std.testing.expectEqualSlices(u32, &.{ 1003, 1006 }, missed.marks[1]);
++    // With a rewind boundary, Req 2 learns one clean fork at 1299 (part - 1) and Req 3 resumes there.
++    const resumed = try questions(Flash, a, 300, 1000, 300, true);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 299, 1299 }, &resumed.from);
++    try std.testing.expectEqualSlices(u32, &.{ 1299, 1600 }, resumed.marks[1]);
++    try std.testing.expectEqualSlices(u32, &.{1600}, resumed.marks[2]);
++    try std.testing.expectEqualSlices(u32, &.{ 299, 1299, 1600, 1600, 1600 }, resumed.kept);
++}
++
+ test "CUDA warm rules: a warm end stays usable only where a family declares it, and its own wait comes through" {
+     const Both = struct {
+         pub const warm_quiet: u64 = 7;

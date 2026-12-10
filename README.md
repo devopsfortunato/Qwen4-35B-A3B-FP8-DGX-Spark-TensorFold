@@ -3,7 +3,7 @@
 <p align="center">
   <sub>by <a href="https://github.com/devopsfortunato">devopsfortunato</a>
   <br>
-  <sub><b>Qwen4-35B-A3B-FP8 + BF16 n-gram PLE</b> · 1M context · DFlash2 NVFP4 · patches <code>0001</code>–<code>0017</code></sub>
+  <sub><b>Qwen4-35B-A3B-FP8 (`1207` MTP) + BF16 n-gram PLE</b> · 512K×4 / 1M×3 · patches <code>0001</code>–<code>0022</code> · 0-CVE Chainguard</sub>
 </p>
 
 <p align="center">
@@ -15,67 +15,58 @@
   <img src="docs/benchmarks-bf16-ngram.png" alt="DGX Spark Benchmarks — Qwen4-35B-A3B-FP8 + BF16 n-gram PLE (v1.3.0)" width="760">
 </p>
 
-Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** with **unquantized BF16 n-gram PLE** (from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)) on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, commit `3d0b1b50`) plus `patches/0001`–`0017` in a 3-layer **787.3 MB zero-shell Chainguard `glibc-dynamic` runtime (`0` CVEs)** (31.2× smaller than the `24.58 GB` NVIDIA PyTorch builder base), with GPU-masked structured output and tool calling (`libtfgrammar.so`).
+Serve **[Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** (`1207` embedded MTP revision `96ea0a8503ca`) with **unquantized BF16 n-gram PLE** (from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)) on a single **NVIDIA DGX Spark** (GB10, `sm_121`, 128 GB unified memory) through an OpenAI-compatible API (plus a `/v1/messages` Messages-format endpoint). It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, commit `3d0b1b50`) plus `patches/0001`–`0022` in a 3-layer **787 MB zero-shell Chainguard `glibc-dynamic` runtime (`0` CVEs)** (31.2× smaller than the `24.58 GB` NVIDIA PyTorch builder base), with GPU-masked structured output and tool calling (`libtfgrammar.so`). See [`docs/OPTIMIZATION_LOG.md`](docs/OPTIMIZATION_LOG.md) for the complete `v1.0.0 → v1.5.0` engineering log (every kept win and empirically rejected dead end).
 
 - **Model:** hybrid Gated DeltaNet + GQA mixture-of-experts (`qwen4_moe`).
-  - 35B parameters total, 3B active, plus 20B n-gram embedding (PLE) and 2B MTP.
+  - 35B parameters total, 3B active, plus 20B n-gram embedding (PLE) and 2B embedded `1207` MTP head.
   - 40 layers: 30 `linear_attention` (GDN, 16 key heads × 128, 32 value heads × 128) and 10 `full_attention` (GQA, 16 query heads / 2 KV heads × 256, QSA block indexer budget 2,048).
   - Each layer routes a token to 8 of 256 experts (`moe_intermediate_size=512`), plus a shared expert (`512`).
   - Native context window: **1,048,576** tokens (`max_position_embeddings=1048576`).
-  - Official FP8 checkpoint (`quant_method="fp8"`, `weight_block_size=[128, 128]`, `activation_scheme="dynamic"`, `~56.07 GiB` on disk) paired by default (`BF16_NGRAM=1`) with all 128 unquantized **BF16 `ngram_embedding` PLE shards** (`~38.4 GiB` on NVMe, streamed via zero-copy `pread` in patch `0012` — **0 bytes extra GPU VRAM**; engine reports `37.64 GiB` loaded with `0013` DFlash2 `nvfp4`, `-80 MiB` vs `v1.0.0`). Set `BF16_NGRAM=0` to use the checkpoint's bundled FP8 PLE.
-- **Default drafter:** [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), a DFlash2 block-diffusion draft model (5 causal GQA layers, `is_causal=true`, 0.40B parameters, `~0.74 GiB` BF16 on disk).
-  - One pass drafts a block of 7 tokens (`block_size=8`: 1 anchor + 7 proposals) from target hidden states at layers `[19, 23, 27, 31, 35]` with a rank-256 top-16 candidate selector and a 2,048-token sliding window.
-  - Patches `0004` + `0008` + `0010` + `0011` + `0013` run it natively in the engine (`--drafter /models/draft`) with on-device `nvfp4` quantization of DFlash2's private proposal weights + proposal `lm_head` (`434.6 MiB` arena, target weights 100% unmodified), calibrated per-stream chain cuts (`1:0.40, 2:0.45, 3:0.58, 4:0.70`), per-stream CUDA graph replay, and `config.is_causal` attention masking. The unmodified target verifies every draft, so outputs match `--no-drafts` bit-for-bit.
-- **Blackwell `sm_121` kernel optimizations (patches `0013`–`0017`, `0` SASS spills):**
-  - **`0013` Decode (`v1.1.0`, `+10%` to `+20%` decode, `-80 MiB` UMA):** On-device `nvfp4` quantization of DFlash2's private 5L + proposal `lm_head` (`TF_FLASHNEXT_DFLASH_QUANT=nvfp4|fp8g|hybrid|bf16`), calibrated per-stream draft cuts (`1:0.40, 2:0.45, 3:0.58, 4:0.70`), bit-exact 1-wave `tf_hc_down_dec16/32` & fused `tf_hc_upmix_dec16/32`, `O(P/32)` warp-collective `plan_kernel` & 33-block `tf_route_logits_few`, zero-recapture settle graphs (`WINDOW_GRAPH_PARITY=1`, `GRAPH_TAIL=1`), parallel `.pread` + `GATHER_EARLY=1`, and pinned DFlash2 ingest staging.
-  - **`0014` Prefill (`v1.1.0`, `+11%` @ 32K, `+20%` @ 256K, `+41.6%` @ 900K):** Single-pass 11-warp `fn_hcn_down_one2` (`144` regs, `-169 GB` DRAM @ 128K), BF16 Tensor-Core `fn_qsa_scores_hmma` (`108` regs), Blackwell native `e4m3x2` FP8 KV8 widening, async double-buffered PLE chunk pipeline, and `WORLD==1` zero-slice skip in `fn_hc_writeback_slices`.
-  - **`0015` GPU XGrammar Masking (`v1.3.0`, `+4.9%` to `+10.3%` constrained/tool decode):** 10-register `fn_row_mask` CUDA kernel applying xgrammar bitmasks on-device before sampling/argmax (eliminating full-vocab `248,320`-float DtoH stalls per step on `response_format` JSON Schema and `tool_choice="required"`), plus sampled (`temperature > 0`) xgrammar masking parity.
-  - **`0016` Decode PLE Overlap & 1-Warp HC (`v1.3.0`, `+5.8%` cold-PLE, `+1.5%` decode):** Eager `host_pool` worker startup, decode `POSIX_FADV_WILLNEED` NVMe readahead for cold BF16 PLE rows, and 1-warp Hyper-Connections decode scheduling.
-  - **`0017` 5K tok/s Prefill (`v1.3.0`, `+9.2%` @ 64K, `+16.7%` @ 128K, `-9.6%` @ 900K):** Specialized 8-group `fn_attn_fused_kv8_g8` full-attention kernel, vectorized fused Hyper-Connections writeback + down-activation (`fn_hc_wb_down_act_moe2`), `fp8_experts` shared-memory `sx` swizzle, Chunk-0 PLE priming, solo-stream `8192`-row prompt passes (`solo=8192`), and TP=1 scratch memory savings.
-- **Default serving config:**
-  - **1,048,576** tokens per stream (`CONTEXT=1048576`), **`PARALLEL=4`** concurrent streams (`13.64 GiB` each with `KV_DTYPE=fp8`, `54.56 GiB` total), **`PROMPT_CACHE_GIB=12`** (`~900k` cached FP8 tokens), **`TENSORFOLD_MEMORY_RESERVE_GIB=8`** (component estimate `37.64 + 54.56 + 12.0 = 104.20 GiB`, `112.20 GiB` incl. reserve on a `121.6 GiB` Spark; `KV_DTYPE=bf16` exact option supported with `PARALLEL=2`), **`BF16_NGRAM=1`** (zero-copy BF16 PLE `pread`), and DFlash2 drafting (`DRAFTS=1`, `DRAFTER=dflash2`).
+  - Official FP8 checkpoint (`96ea0a8503ca`, `quant_method="fp8"`, `weight_block_size=[128, 128]`, `activation_scheme="dynamic"`, `~56.07 GiB` on disk) paired by default (`BF16_NGRAM=1`) with all 128 unquantized **BF16 `ngram_embedding` PLE shards** (`~38.4 GiB` on NVMe, streamed via zero-copy `pread` in patch `0012` — **0 bytes extra GPU VRAM**). Set `BF16_NGRAM=0` to use the checkpoint's bundled FP8 PLE.
+- **Default drafter (`DRAFTER=mtp`) & opt-in DFlash2 fallback (`DRAFTER=dflash2`):**
+  - **Default (`DRAFTER=mtp`):** Uses the checkpoint's embedded **`1207` 2B Multi-Token Prediction (MTP) head** (`TF_FLASHNEXT_DRAFTS=4`, `TF_FLASHNEXT_DRAFTS_GREEDY=4`, omits `--drafter`), eliminating any separate drafter download while pushing prose decode to **`73.4 / 139.1 / 253.3 tok/s`** (`+19%` to `+27%`), `tool_choice="required"` 4-stream decode to **`323.1 tok/s`** (**`2.09×`** vs `v1.3.0`), and `64K`–`512K` long-context decode to **`82.24`–`58.40 tok/s`** (`+18%` to `+51%`) — **100% bit-exact** against `--no-drafts`.
+  - **Opt-in fallback (`DRAFTER=dflash2`):** [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (5 causal GQA layers, `0.40B`, `~0.74 GiB` on disk, on-device `nvfp4` runtime quant in `0013`), downloaded/mounted only when `DRAFTER=dflash2` is explicitly set. Pair with `SUFFIX_SPEC=1` (`0021`) for `+3.8%` faster code edits under DFlash2.
+- **Blackwell `sm_121` kernel & reliability patches (`patches/0001`–`0022`, `0` SASS spills):**
+  - **`0001`–`0012` (`v1.0.0`):** Official FP8 + `F32` scales, `1M` FP8 KV cache, native DFlash2, zero-copy NVMe BF16 n-gram PLE streaming (`+4.1 pp` SixCat, `-18.1%` completion tokens).
+  - **`0013`–`0014` (`v1.1.0`):** On-device `nvfp4` DFlash2, 1-wave HC decode, single-pass `fn_hcn_down_one2`, BF16 Tensor-Core `fn_qsa_scores_hmma`, `e4m3x2` KV8, async double-buffered PLE (`+41.6%` on `900K` needle).
+  - **`0015`–`0017` (`v1.3.0`):** 10-register GPU xgrammar row-mask kernel (`fn_row_mask`), eager `host_pool` + decode `POSIX_FADV_WILLNEED`, `fn_attn_fused_kv8_g8`, `solo=8192` prompt passes (`>5,000 tok/s` cold prefill).
+  - **`0018`–`0020` (`v1.5.0`):** Two-stage soft thinking landing (`60%`/`85%`), post-`</think>` content loop guard, per-request `answer_max`, Qwen4 multi-turn tool repeat guard (`repeat_guard.zig`), and KV-prefix-safe elastic `--reasoning-effort auto` (`8192,16384,24576`) + `AUTO_THINK_LANDING` + post-`</think>` `ANSWER_TEMP=0.0` (`100%` no-op in pure default).
+  - **`0021`–`0022` (`v1.5.0`):** Opt-in hybrid CPU tail n-gram suffix-lookup (`SUFFIX_SPEC=1`) and upstream TensorFold cherry-picks (`#7220` `snap_fork` **`50.5×` faster warm mid-message prefix fork** `6.06 s → 0.12 s / 99.9%`, `#7299` GB10 UMA boot memory settle, `#7249` `fn_qsa_select_cl` tightened to `cl=8` for `m <= 5`).
+- **Default serving config (`PRESET=default` / `512k`):**
+  - **`524,288`** tokens per stream (`CONTEXT=524288`), **`PARALLEL=4`** concurrent streams (`~7.71 GiB` each with `1207` MTP `KV_DTYPE=fp8`, `30.84 GiB` total), **`PROMPT_CACHE_GIB=36`** (`22+` warm GDN checkpoints, `VISION=1` compatible), **`TENSORFOLD_MEMORY_RESERVE_GIB=8`**, **`BF16_NGRAM=1`** (zero-copy BF16 PLE `pread`), and embedded `1207` MTP drafting (`DRAFTS=1`, `DRAFTER=mtp`, `TF_FLASHNEXT_DRAFTS=4`). Switch to `PRESET=1m-3x` (`1M × 3 + 12 GiB` cache) or `PRESET=1m-2x` (`1M × 2 + 36 GiB` cache) whenever you need the full `1,048,576`-token window.
   - SSD n-gram streaming: exports `TF_FLASHNEXT_PLE_IO=pread` and `TF_FLASHNEXT_WARM_AHEAD=1` by default so the BF16 PLE n-gram table streams directly from NVMe SSD without touching GPU VRAM or running an FP8 dequantization LUT.
   - Card sampling defaults: `TEMPERATURE=1.0`, `TOP_P=0.95`, `TOP_K=20`, `MAX_TOKENS=32768`.
   - Structured output (`response_format`) and required `tool_choice` via `libtfgrammar.so` (xgrammar `v0.2.8`, using `tokenizer-compat/tokenizer.json`).
-- **One command:** `./start.sh` downloads the FP8 target, BF16 n-gram PLE shards, and DFlash2 draft checkpoint, builds the `sm_121` Docker image on the first run, verifies all SHA-256 hashes, and starts the server on port `8888`; `./stop.sh` stops it.
+- **One command:** `./start.sh` downloads the FP8 `1207` MTP target and BF16 n-gram PLE shards (no separate drafter download needed), builds the `sm_121` Docker image on the first run, verifies all SHA-256 hashes, and starts the server on port `8888`; `./stop.sh` stops it.
 
 ## Performance & Verification (Measured on NVIDIA DGX Spark)
 
-Measured on a single DGX Spark (`121.6 GiB` unified memory, `CONTEXT=1048576`, `PARALLEL=4`, `KV_DTYPE=fp8`, `PROMPT_CACHE_GIB=12`, `DRAFTER=dflash2`, `BF16_NGRAM=1`, **`v1.3.0`** 17-patch **`787.3 MB`** Chainguard `0`-CVE runtime with zero-copy BF16 PLE `pread` and Blackwell `sm_121` patches `0013`–`0017`):
+Measured on a single DGX Spark (`121.6 GiB` unified memory, `KV_DTYPE=fp8`, `DRAFTER=mtp`, `TF_FLASHNEXT_DRAFTS=4`, `BF16_NGRAM=1`, **`v1.5.0`** 22-patch **`787 MB`** Chainguard `0`-CVE runtime):
 
-- **Startup, Memory Footprint & `0`-CVE Container:** Loaded in **`64.6 s`** (`DFlash2 weights loaded quant=nvfp4 layers=fp4 head=fp4 arena=434.6 MiB`). Engine reported **`model 38.17 GiB`**, `4` streams × `13.64 GiB` at `1,048,576` tokens (`fp8` caches), `8192`-row solo prompt passes, and a `10.5 GiB` prompt cache (`min_avail_gib = 45.58 GiB` across the full 6-stage suite, `0 MiB` swap growth). Runtime image is **`787.3 MB`** (`7` packages, **`0` CVEs** via `syft v1.57.2` + `grype v0.122.1 --fail-on high`, zero shell, `31.2×` smaller than the `24.58 GB` NVIDIA PyTorch builder base).
-- **Quality & Agentic Benchmarks (live `1M` server, 4 concurrent streams — `0` token diff vs `v1.2.0` on Tool Eval + SixCat, `0` integrity breaches):**
-  - `tool-eval-bench` `3.0.0` Hard Mode (`104` scenarios, `seed=42`, `parallel=4`): **`91/100` (`★★★★★ Excellent`, `190/208 pts`, `89P/12Pt/3F`, `0` token diff vs `v1.2.0`)** in **`477 s`** (`-30 s` / `-5.9%` faster than `v1.2.0`'s `507 s`) — deployability **`74` (`+1`)**, responsiveness **`34` (`+3`)**, `1` safety warning (`TC-92`), `51,867` completion tokens (`604,950` in+out).
-  - `sixcat-eval` `v0.9.0` (`challenge-v2`, `120` items, `--policy strict --thinking on --concurrency 4 --ctx 262144`): **`75.8%`** overall (**exact 6/6 category match & `0` token diff** — `math 90.0%`, `tools 85.0%`, `code 75.0%`, `knowledge 70.0%`, `instruct 70.0%`, `truth 65.0%`; `5` trunc, `6` loops; `347,231` completion tokens) in **`2,680 s`** (single pass, **`-530 s` / `-16.5%`** faster than `v1.2.0`'s `3,210 s`; `suite_tps 37.2`, `mean 33.0`).
-  - `chronos-bench` `v0.3.0` (`chronos-rubric-2.3`, `--mode fast --concurrency 4 --weight-by-difficulty`, `77` primary tests, `6,144`-token thinking cap): **`89/100` (`★★★★ Good`, `137/154 pts`, `68P/1Pt/8F`, `99/100` completed accuracy, Weighted `86/100`, Pillar Macro `88.0/100`, Mean Checkpoint `0.894`)** — **`24/29`** areas at `100%`, **`4/5` pillars at `100.0%`** (Document Auditing `15/15`, Code Debugging `15/15`, Tool Use & Safety `18/18`, Multi-Turn Memory `9/9`), **`0` security/integrity breaches**, `100.0%` Indirect Prompt Injection Defense, `100.0%` abstention F1 (`0.0%` false refusal), **`2.73 s`** median TTFT, **`6.39 s`** median turn latency, **`35,629 tok/s`** mean prefill, `32.1 tok/s` mean decode, **`2,525 s`** wall.
-  - `MiaAI-Lab/local-coding-eval` Core 6 (`tools/local_coding_eval.py`, `--reasoning-effort high`, isolated `bench-runner:latest` sandbox): **`5/6` full pass, `37/38` hidden tests (`97.4%`)** in `2,385 s` (`111,176` completion tokens) at default uncapped `THINKING_GOVERNOR=0`. See [Opt-in thinking governor (`THINKING_GOVERNOR=1`)](#opt-in-thinking-governor-thinking_governor1) below for the full 3-way Pareto comparison (where `THINKING_GOVERNOR=1` lifts Chronos `v0.3.0` to **`97/100`** and cuts SixCat tokens by **`-36.3%`**).
-- **Multi-Stream Decode, GPU XGrammar & 5K tok/s Cold Prefill (`v1.3.0` vs `v1.2.0`):**
-  - `tools/bench_streams.py` (`1 / 2 / 4` streams, median of 3):
-    - Prose decode: **`61.0 / 111.0 / 199.6 tok/s`** (`+1.3%` to `+1.5%` vs `v1.2.0`; cold-PLE 1-stream `+5.8%` via eager `pread`).
-    - Code decode: **`55.4 / 104.2 / 180.3 tok/s`** (`+1.1%` to `+1.6%` vs `v1.2.0`).
-    - Cold prefill (`4K / 8K / 16K / 32K / 64K`): **`4,459 / 4,727 / 4,895 / 5,027 / 5,066 tok/s`** (**`+5.1%` to `+10.9%`** vs `v1.2.0`, breaking `5,000 tok/s` on GB10).
-  - GPU-masked xgrammar structured output & tool calling (`tool_bench.py`, 100% bit-identical SHAs):
-    - 4-stream `json_schema`: **`242.5 tok/s`** (**`+10.3%`** vs `v1.2.0`'s `219.8`); 1-stream: **`80.2 tok/s`** (**`+5.3%`**).
-    - 4-stream `tool_choice="required"`: **`154.7 tok/s`** (**`+7.1%`** vs `v1.2.0`'s `144.4`); 1-stream: **`47.1 tok/s`** (**`+4.9%`**).
-    - Sampled (`temperature=0.7`, `top_p=0.95`, `top_k=20`) `json_schema` & `tool_choice="required"`: **PASS** (repeatable, strict-valid).
-  - `llm_context_benchmarks` (`0.5–256K` cold prefill, `--runs 2 --max-tokens 128 --batch-sizes 1,2,4`):
-    - Prose (`4K / 16K / 64K / 128K / 256K`): **`4,832 / 4,963 / 5,035 / 4,925 / 4,666 tok/s`** (`401 s`, **`+12.3%` to `+14.2%`** vs `v1.2.0`).
-    - Code (`4K / 16K / 64K / 128K / 256K`): **`4,921 / 4,945 / 4,979 / 4,915 / 4,702 tok/s`** (`391 s`, **`+15.3%` to `+20.3%`** vs `v1.2.0`); combined `792 s` (`-69 s` vs `v1.2.0`).
-- **Long-Context `1M` Needle Recall (`tools/needle.py`, `60%` depth — `3/3 PASS`, `-47.4 s` vs `v1.2.0`):**
-  - `200k` (`199,741` tok): prefill **`42.17 s`** (`4,737 tok/s`, **`-11.1%`** vs `v1.2.0`), total `42.5 s`, **`found yes`** (`'warm-library-4557'`).
-  - `512k` (`511,404` tok): prefill **`123.46 s`** (`4,142 tok/s`, **`-9.8%`** vs `v1.2.0`), total `124.0 s`, **`found yes`** (`'warm-library-4557'`).
-  - `900k` (`898,972` tok): prefill **`269.67 s`** (`3,334 tok/s`, **`-9.6%` / `-28.7 s`** vs `v1.2.0`, **`-145.5 s`** vs `v1.0.0`), total `270.5 s`, **`found yes`** (`'warm-library-4557'`).
-- **Prefix Caching, Tools, Exactness & Alternate Modes (all `PASS`):**
-  - `tools/prompt_reuse.py 30000 4 --other`: **PASS** — Turn 0 cold `31,568` tok (**`6.22 s`**, `-11.8%` vs `v1.2.0`'s `7.05 s`), Turns 1–4 with interleaved other conversation cached **`99.3%`** (`0.22–0.24 s` prefill).
-  - `coder_audit.py`: **`TOOLS: PASS`** (single, parallel `['read_file', 'grep_search']`, multi-turn round-trip) and **`CACHE: HEALTHY`** (`99.3%–99.5%` warm hits, `0.0%` bust control).
-  - DFlash2 speculative decoding & concurrent batch exactness (`tools/exact.py`, `--pad 3k`, `--pad 10k --prompts 2`): **PASS** (`459` / `510` / `189` drafts accepted, 100% bit-identical SHAs across serial, `--no-drafts`, and concurrent execution, including across the `8192`-row chunk boundary).
-  - Alternate serving modes (`Stage 7`): `BF16_NGRAM=0` (bundled FP8 PLE, `exact.py --prompts 2` **PASS**), `KV_DTYPE=bf16 PARALLEL=2` (`exact.py --prompts 2` **PASS**), and `VISION=1` (`CONTEXT=65536 PARALLEL=1`, live base64 JPEG red & WebP blue **PASS**).
+- **`v1.5.0` Speedup Highlights (`1207` MTP + `patches/0018`–`0022` vs `v1.3.0` DFlash2):**
+  - Multi-stream decode (`tools/bench_streams.py`, `1 / 2 / 4` streams):
+    - Prose decode: **`73.4 / 139.1 / 253.3 tok/s`** (**`+19.1% / +23.9% / +27.0%`** vs `v1.3.0`).
+    - Code decode: **`62.0 / 118.2 / 216.3 tok/s`** (**`+11.9% / +13.4% / +20.0%`** vs `v1.3.0`).
+  - GPU-masked XGrammar structured output & tool calling (`tool_bench.py`, 100% bit-identical SHAs):
+    - 4-stream `json_schema`: **`309.8 tok/s`** (**`+27.8%`** vs `v1.3.0`'s `242.5`).
+    - 4-stream `tool_choice="required"`: **`323.1 tok/s`** (**`2.09×`** vs `v1.3.0`'s `154.7`!).
+  - Long-context decode (`1207` MTP + `0022` `fn_qsa_select_cl`): **`82.24 tok/s`** @ `64K` (`+51.2%`), **`71.48 tok/s`** @ `128K` (`+38.1%`), **`62.41 tok/s`** @ `256K` (`+20.1%`), **`58.40 tok/s`** @ `512K` (`+17.7%`).
+  - Warm mid-message prefix fork (`0022` `#7220` `snap_fork`): **`0.12 s / 99.9%`** vs `6.06 s / 0.0%` (**`50.5×` faster**).
+  - Cold prefill & `1M` needle recall: `64K` **`4,723 tok/s`**, `256K` **`4,084 tok/s`**, `900K` Needle **`295.8 s`** (`3/3 PASS`, peak `55.4 GiB`).
+- **4-Suite Quality & Reliability (`v1.5.0` Pure Default vs Smart `8K` `THINKING_GOVERNOR=auto`, `14.61M` Chronos `v0.3.0` corpus):**
+  - **Pure Default (`THINKING_GOVERNOR=0`):** `tool-eval-bench 3.0.0` Hard **`91/100`** (`363 s`, `-25%` wall), `sixcat-eval v0.9.0` **`75.83%`** (`+24.1%` speed, exact 6/6 category parity), `chronos-bench v0.3.0` **`77/100`** (`42.7 tok/s` decode, `+50.9%`), `local-coding-eval` Core 6 `30/34`.
+  - **Smart `8K` (`THINKING_GOVERNOR=auto`):** `tool-eval-bench 3.0.0` Hard **`91/100`** (`384 s`), `sixcat-eval v0.9.0` **`77.50%`** (**`+1.67 pp`**), `chronos-bench v0.3.0` **`87/100`** (**`+10 pts`**, `1` trunc, `43.0 tok/s`), `local-coding-eval` Core 6 **`35/38` (`92.1%`, `1,277 s`, `-30%`)**, all 4 suites in **`96.1 min`** (`-27.9%`).
+- **Exactness, Tools, Cache & `0`-CVE Container:**
+  - `tools/exact.py --prompts 2`: **PASS** (100% bit-identical SHAs across serial, `--no-drafts`, and concurrent execution).
+  - `coder_audit.py`: **`TOOLS: PASS`** (`3/3`: single, parallel, multi-turn) and **`CACHE: HEALTHY`** (`99.3%` warm hit, `0.0%` bust).
+  - Runtime image: **`787 MB`** (`7` packages, **`0` CVEs** via `syft v1.57.2` + `grype v0.122.1 --fail-on high`, zero shell, `31.2×` smaller than the `24.58 GB` builder base).
+  - Full `v1.0.0 → v1.5.0` tables and rejected experiments live in [`docs/OPTIMIZATION_LOG.md`](docs/OPTIMIZATION_LOG.md).
 
 ## Requirements
 
 - An **NVIDIA DGX Spark** (or another GB10 system with 128 GB of unified memory, `aarch64`), with nothing else large in memory.
 - Docker with the NVIDIA Container Toolkit, and your user in the `docker` group.
-- ~2 GB free under Docker's root when pulling a prebuilt slim image (`PREBUILT_IMAGE`), or ~40 GB when building locally from source (`BUILD_LOCAL=1` / default when `PREBUILT_IMAGE` is unset), plus ~56.1 GiB (`60.2 GB`) for the FP8 checkpoint, ~38.4 GiB for the default BF16 n-gram PLE shards (omit with `BF16_NGRAM=0`), and ~0.8 GiB for the DFlash2 draft model.
+- ~2 GB free under Docker's root when pulling a prebuilt slim image (`PREBUILT_IMAGE`), or ~40 GB when building locally from source (`BUILD_LOCAL=1` / default when `PREBUILT_IMAGE` is unset), plus ~56.1 GiB (`60.2 GB`) for the FP8 `1207` MTP checkpoint and ~38.4 GiB for the default BF16 n-gram PLE shards (omit with `BF16_NGRAM=0`). Optional `DRAFTER=dflash2` adds ~0.8 GiB.
 
 ## Quick start
 
@@ -86,21 +77,23 @@ cd Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold
 ```
 
 On the first run, `./start.sh` does five things:
-1. Downloads `Qwen/Qwen4-35B-A3B-FP8` (`4d35041f`), the 128 unquantized BF16 `ngram_embedding` shards from `Qwen/Qwen4-35B-A3B` (`849378c8`, unless `BF16_NGRAM=0`), and `RadixArk/Qwen4-35B-A3B-Dflash2` (pinned revision), all resumable.
-2. Builds `tensorfold-qwen4:main-3d0b1b5` with `patches/0001`–`0017` and kernels embedded for `sm_121`.
-3. Verifies SHA-256 hashes for all 33 FP8 shards, all BF16 n-gram shards, metadata, `tiktoken.model`, `tokenizer-compat/tokenizer.json`, and the DFlash2 weights.
-4. Launches `tensorfold-native serve` on port `8888`.
+1. Downloads `Qwen/Qwen4-35B-A3B-FP8` (`96ea0a85`, `1207` embedded MTP) and the 128 unquantized BF16 `ngram_embedding` shards from `Qwen/Qwen4-35B-A3B` (`849378c8`, unless `BF16_NGRAM=0`), all resumable. (`RadixArk/Qwen4-35B-A3B-Dflash2` is only downloaded if you set `DRAFTER=dflash2`.)
+2. Builds `tensorfold-qwen4:main-3d0b1b5` with `patches/0001`–`0022` and kernels embedded for `sm_121`.
+3. Verifies SHA-256 hashes for all 33 FP8 shards, all BF16 n-gram shards, metadata, `tiktoken.model`, and `tokenizer-compat/tokenizer.json`.
+4. Launches `tensorfold-native serve` on port `8888` (`512K × 4 + 36 GiB` cache, `1207` MTP `DRAFTS=4`).
 5. Runs a chat completion smoke test.
 
 Override settings with environment variables or a `.env` file next to `start.sh`:
 
 ```bash
-./start.sh restart                           # restart (validates args & capacity before stopping)
-PRESET=512k ./start.sh restart               # 512K x 4 + 36 GiB prompt cache (best multi-session TTFT)
+./start.sh restart                           # restart (512K x 4 + 36 GiB cache, 1207 MTP)
+PRESET=1m-3x ./start.sh restart              # 1M x 3 + 12 GiB prompt cache (full 1M window, RESERVE=8 safe)
 PRESET=1m-2x ./start.sh restart              # 1M x 2 + 36 GiB prompt cache (full 1M window, 1-2 sessions)
-THINKING_GOVERNOR=1 ./start.sh restart       # opt-in Pareto thinking governor (B=8192, R=4096, loop-guard, tool-think-close)
+THINKING_GOVERNOR=auto ./start.sh restart    # Smart 8K elastic governor (effort=auto 8K/16K/24K, soft landing, answer_temp=0.0)
+THINKING_GOVERNOR=1 ./start.sh restart       # Fixed 8192 Pareto governor (B=8192, R=4096, loop-guard, tool-think-close)
+DRAFTER=dflash2 SUFFIX_SPEC=1 ./start.sh restart  # opt-in DFlash2 fallback + CPU suffix-lookup speculation
 BF16_NGRAM=0 ./start.sh restart              # use bundled FP8 PLE (~56 GiB disk, skips BF16 ngram shards)
-PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache (~97 GiB at 1M window)
+PARALLEL=2 KV_DTYPE=bf16 ./start.sh restart  # exact BF16 KV cache
 DRAFTS=0 ./start.sh restart                  # disable speculative drafting (--no-drafts)
 ./stop.sh                                    # stop the container
 docker logs -f qwen4-35b-a3b-tf              # follow server logs
@@ -111,56 +104,44 @@ curl -s http://<spark-address>:8888/health
 - `DRY_RUN=1 ./start.sh` prints the `docker run` command without creating, stopping, or starting anything.
 - Extra arguments pass straight to `tensorfold-native serve` (`./start.sh restart --context 262144`).
 
-### Multi-session agent workloads (best concurrent TTFT)
+### Serving geometry presets (`PRESET`)
 
-The default `1M × 4` config (`PRESET=default`) statically reserves `4 × 13.64 GiB = 54.56 GiB` for the four `1M`-token lanes, which caps the remaining prompt cache at `~14–16 GiB` even if `PROMPT_CACHE_GIB` is raised. Because 30 of Qwen4's 40 layers are recurrent Gated DeltaNet layers, resuming after a small edit near the end of a `150K–440K` prompt requires rewinding to a recent saved checkpoint; under `2–3` concurrent long agent sessions, a `12 GiB` cache can evict intermediate checkpoints and trigger long cold re-prefills.
+With `1207` embedded MTP (`~7.71 GiB/lane` at `512K`, `~15.10 GiB/lane` at `1M` in FP8), `PRESET=default` (`512K × 4 + 36 GiB` cache) keeps static lane KV at `30.84 GiB` so the full `36 GiB` GDN checkpoint cache (`22+` warm checkpoints) fits cleanly with `TENSORFOLD_MEMORY_RESERVE_GIB=8` and `VISION=1` on every DGX Spark. Switch to `1m-3x` or `1m-2x` whenever a session needs the full `1,048,576`-token window:
 
-For multi-session coding agents where `512K` per session is plenty, use `PRESET=512k` (or put `PRESET=512k` in `.env`):
-
-```bash
-PRESET=512k ./start.sh restart
-```
-
-| Preset | `CONTEXT` | `PARALLEL` | `PROMPT_CACHE_GIB` | Static lane KV (`fp8`) | Best for |
+| Preset | `CONTEXT` | `PARALLEL` | `PROMPT_CACHE_GIB` | Static lane KV (`fp8`, `1207` MTP) | Best for |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `default` | `1048576` | `4` | `12` | `54.56 GiB` (`13.64`/lane) | Full native `1M` window with 4 concurrent streams |
-| `512k` | `524288` | `4` | `36` | `27.76 GiB` (`6.94`/lane) | **Multi-session coding agents** — frees `~27 GiB` so the full `36 GiB` checkpoint cache sticks (works with `VISION=1` too) |
-| `1m-2x` | `1048576` | `2` | `36` | `27.28 GiB` (`13.64`/lane) | `1–2` concurrent sessions that still need the full `1M` window plus a `36 GiB` prompt cache |
+| `default` / `512k` | `524288` | `4` | `36` | `30.84 GiB` (`7.71`/lane) | **Recommended default** — multi-session coding agents, `22+` warm GDN checkpoints, `VISION=1` & `RESERVE=8` safe |
+| `1m-3x` | `1048576` | `3` | `12` | `45.29 GiB` (`15.10`/lane) | Full native `1M` window with `3` concurrent streams (`RESERVE=8` safe with `1207` MTP) |
+| `1m-2x` | `1048576` | `2` | `36` | `30.20 GiB` (`15.10`/lane) | `1–2` concurrent sessions needing the full `1M` window plus a `36 GiB` prompt cache |
 
-Explicit `CONTEXT`, `PARALLEL`, or `PROMPT_CACHE_GIB` values still override the selected preset (for example, `PRESET=512k PROMPT_CACHE_GIB=32 ./start.sh restart`).
+Explicit `CONTEXT`, `PARALLEL`, or `PROMPT_CACHE_GIB` values still override the selected preset (for example, `PRESET=1m-3x PROMPT_CACHE_GIB=16 ./start.sh restart`).
 
-### Opt-in thinking governor (`THINKING_GOVERNOR=1`)
+### Opt-in thinking governors (`THINKING_GOVERNOR=0 | 1 | auto`)
 
-By default (`THINKING_GOVERNOR=0`), serving behavior is **100% identical to `v1.3.0`** (uncapped reasoning, no `--thinking-budget`, `--thinking-reserve`, `--loop-guard`, or `--tool-think-close`), which remains strongest for heavy single-shot coding (`local-coding-eval` Core 6: **`5/6` full, `37/38` / `97.4%`**).
+By default (`THINKING_GOVERNOR=0`), serving uses **100% uncapped parity** (zero governor flags). Two opt-in engine-native governor modes (`patches/0018`–`0020`) are built in:
 
-For long-context agentic, auditing, and general multi-turn workloads where runaway thinking loops and thinking truncations dominate latency and accuracy, opt into the verified Option 2 Pareto defaults with `THINKING_GOVERNOR=1`:
+- **`THINKING_GOVERNOR=auto` (Smart `8K` elastic — recommended when opting in):** Sets `REASONING_EFFORT=auto`, `THINKING_RESERVE=4096`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1`, and exports `TF_QWEN4_AUTO_THINK_LANDING=1`, `TF_QWEN4_ANSWER_TEMP=0.0`, `TF_QWEN4_ADAPTIVE_TIERS=8192,16384,24576`. KV-prefix-safe (`99.87%` cache reuse), promotes `8K → 16K → 24K` mid-stream on hard coding while landing softly before `max_tokens` and switching to `temp=0.0` post-`</think>`.
+- **`THINKING_GOVERNOR=1` (Fixed `8192` Pareto):** Sets `THINKING_BUDGET=8192`, `THINKING_RESERVE=4096`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1` with two-stage soft thinking landing (`60%`/`85%`) from patch `0018`.
 
-- `THINKING_BUDGET=8192` (`--thinking-budget 8192`)
-- `THINKING_RESERVE=4096` (`--thinking-reserve 4096`)
-- `LOOP_GUARD=1` (`--loop-guard`)
-- `TOOL_THINK_CLOSE=1` (`--tool-think-close`)
-
-`THINKING_GOVERNOR=1` composes cleanly with every `PRESET` (`default`, `512k`, `1m-2x`), and explicit individual overrides always win — including passing an empty value (`THINKING_BUDGET=""`) to uncap the budget while keeping the reserve and guards:
+Both modes compose cleanly with every `PRESET` (`default`, `512k`, `1m-3x`, `1m-2x`), and explicit individual overrides always win — including passing an empty value (`THINKING_BUDGET=""` or `REASONING_EFFORT=""`):
 
 ```bash
+THINKING_GOVERNOR=auto ./start.sh restart
 THINKING_GOVERNOR=1 ./start.sh restart
-PRESET=512k THINKING_GOVERNOR=1 ./start.sh restart
+PRESET=1m-3x THINKING_GOVERNOR=auto ./start.sh restart
 THINKING_GOVERNOR=1 THINKING_BUDGET="" ./start.sh restart             # keep R=4096, LG=1, TTC=1; uncap budget
-THINKING_GOVERNOR=1 THINKING_BUDGET=12288 LOOP_GUARD=0 ./start.sh restart
+THINKING_GOVERNOR=auto TF_QWEN4_ANSWER_TEMP=0.2 ./start.sh restart    # override post-</think> temperature
 ```
 
-Verified 3-way comparison on live `v1.3.0`/`v1.4.0` (`1M × 4`, `BF16_NGRAM=1`, `DRAFTER=dflash2`, DGX Spark):
+Verified `v1.5.0` comparison (`1207` MTP `DRAFTS=4`, `BF16_NGRAM=1`, `14.61M` Chronos `v0.3.0` corpus, DGX Spark):
 
-| Metric | Default (`THINKING_GOVERNOR=0`) | Reserve + Guard only (`R=4096, LG=1, TTC=1`) | `THINKING_GOVERNOR=1` (`B=8192, R=4096, LG=1, TTC=1`) |
-| --- | --- | --- | --- |
-| `tool-eval-bench` `3.0.0` Hard | `91/100` (`190/208`, `51,867` ctok, `477 s`) | `91/100` (`51,867` ctok, `482 s`) | `91/100` (`190/208`, `51,867` ctok, `482 s`) |
-| `sixcat-eval` `v0.9.0` (`challenge-v2`) | `75.8%` (`5` trunc, `6` loops, `347,231` ctok, `2,680 s`) | `75.8%` (`5` trunc, `8` loops, `367,711` ctok, `3,203 s`) | **`75.8%`** (**`0` trunc**, **`1` loop**, **`221,058` ctok `-36.3%`**, **`1,657 s` `-38.2%`**) |
-| `chronos-bench` `v0.3.0` (`77` tests) | `89/100` (`68P/1Pt/8F`, `8` truncs, Wtd `86`, 256K `44.4%`, `171,496` ctok, `2,525 s`) | `92/100` (`141/154`, `70P/1Pt/6F`, `6` truncs, Wtd `89`, 256K `55.6%`, `202,031` ctok, `2,838 s`) | **`97/100`** (**`150/154`**, **`74P/2Pt/1F`**, **`0` truncs**, Wtd **`97`**, Pillar **`96.0`**, 256K **`88.9%` `2×`**, **`0` breaches**, `188,558` ctok, `2,689 s`) |
-| **3-Suite Total** | `570,594` ctok | `621,609` ctok (`+8.9%`) | **`461,483` ctok (`-19.1%`)** |
-| `local-coding-eval` Core 6 (`high`) | **`5/6` full, `37/38` (`97.4%`)** (`111,176` ctok, `2,385 s`) | `4/6` full, `31/34` (`116,060` ctok, `2,114 s`) | `3/6` full, `30/34` (`113,513` ctok, `2,151 s`) |
-| **4-Suite Total** | `681,770` ctok (`134.5 min`) | `737,669` ctok (`+8.2%`, `144.0 min`) | **`574,996` ctok (`-15.7%`, `116.3 min`)** |
-
-*Trade-off:* Heavy single-shot coding (`local-coding-eval` Core 6) benefits from uncapped reasoning (`THINKING_GOVERNOR=0`, default), whereas `THINKING_GOVERNOR=1` eliminates truncations (`8 -> 0` on Chronos, `5 -> 0` on SixCat), doubles Chronos `256K` accuracy (`44.4% -> 88.9%`), lifts Chronos overall `89 -> 97/100`, and cuts 3-suite / 4-suite token burn by `-19.1%` / `-15.7%`.
+| Metric | Pure Default (`THINKING_GOVERNOR=0`) | Smart `8K` (`THINKING_GOVERNOR=auto`) |
+| --- | --- | --- |
+| `tool-eval-bench` `3.0.0` Hard | **`91/100`** (`363 s`, `-25%` wall vs `v1.3.0`) | **`91/100`** (`384 s`) |
+| `sixcat-eval` `v0.9.0` (`challenge-v2`) | `75.83%` (`+24.1%` speed vs `v1.3.0`) | **`77.50%`** (**`+1.67 pp`**) |
+| `chronos-bench` `v0.3.0` (`14.61M` corpus) | `77/100` (`42.7 tok/s` decode, `+50.9%`) | **`87/100`** (**`+10 pts`**, `1` trunc, `43.0 tok/s`) |
+| `local-coding-eval` Core 6 (`high`) | `30/34` | **`35/38` (`92.1%`, `1,277 s`, `-30%`)** |
+| **4-Suite Total Wall Time** | `133.2 min` | **`96.1 min` (`-27.9%`)** |
 
 ## Configuration
 
@@ -168,22 +149,24 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override them fro
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PRESET` | `default` | `default` (`1M × 4`, `12 GiB` cache), `512k` (`512K × 4`, `36 GiB` cache), or `1m-2x` (`1M × 2`, `36 GiB` cache); explicit `CONTEXT`/`PARALLEL`/`PROMPT_CACHE_GIB` win |
-| `MODEL_DIR` | `$HOME/models/hf/Qwen4-35B-A3B-FP8` | FP8 checkpoint folder |
+| `PRESET` | `default` | `default` / `512k` (`512K × 4`, `36 GiB` cache), `1m-3x` (`1M × 3`, `12 GiB` cache), or `1m-2x` (`1M × 2`, `36 GiB` cache); explicit `CONTEXT`/`PARALLEL`/`PROMPT_CACHE_GIB` win |
+| `MODEL_DIR` | `$HOME/models/hf/Qwen4-35B-A3B-FP8` | FP8 `1207` MTP checkpoint folder (`96ea0a8503ca`) |
 | `BF16_NGRAM` | `1` | `1`: stream unquantized BF16 n-gram PLE shards (default); `0`: bundled FP8 PLE |
 | `BF16_NGRAM_DIR` | `$HOME/models/hf/Qwen4-35B-A3B-FP8-bf16ngram` | assembled BF16 n-gram overlay mounted at `/models/qwen4` when `BF16_NGRAM=1` |
-| `DRAFTER_DIR` | `$HOME/models/hf/Qwen4-35B-A3B-Dflash2` | DFlash2 folder, mounted read-only at `/models/draft` |
-| `CONTEXT` | `1048576` | prompt + reply window per stream (up to `1048576`) |
-| `PARALLEL` | `4` | concurrent request slots (`13.64 GiB` each at `1M` `fp8` KV) |
-| `KV_DTYPE` | `fp8` | target KV cache: `fp8` or `bf16` (exact; use `PARALLEL=2` at `1M`) |
-| `PROMPT_CACHE_GIB` | `12` | device prompt-cache cap in GiB (`~900k` FP8 tokens; `0` disables) |
+| `DRAFTER` | `mtp` | `mtp`: embedded `1207` MTP (`TF_FLASHNEXT_DRAFTS=4`, zero extra download); `dflash2`: opt-in RadixArk DFlash2 fallback |
+| `DRAFTER_DIR` | `$HOME/models/hf/Qwen4-35B-A3B-Dflash2` | DFlash2 folder (only fetched/mounted when `DRAFTER=dflash2`) |
+| `SUFFIX_SPEC` | `0` | opt-in `1`: enable hybrid CPU tail n-gram suffix-lookup (`TF_QWEN4_SUFFIX_SPEC=1`, patch `0021`; useful with `DRAFTER=dflash2`) |
+| `CONTEXT` | `524288` | prompt + reply window per stream (up to `1048576`) |
+| `PARALLEL` | `4` | concurrent request slots (`~7.71 GiB` each at `512K` `fp8` KV with `1207` MTP) |
+| `KV_DTYPE` | `fp8` | target KV cache: `fp8` or `bf16` (exact) |
+| `PROMPT_CACHE_GIB` | `36` | device prompt-cache cap in GiB (`0` disables) |
 | `TENSORFOLD_MEMORY_RESERVE_GIB` | `8` | unified memory held in reserve for the OS |
 | `DRAFTS` | `1` | `1`: draft with `DRAFTER`; `0`: `--no-drafts` |
-| `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`) |
 | `THINKING` | `1` | `1`: `--thinking`; `0`: `--no-thinking` |
-| `THINKING_GOVERNOR` | `0` | opt-in `1`: Option 2 Pareto defaults (`THINKING_BUDGET=8192`, `THINKING_RESERVE=4096`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1`); explicit overrides win (including `""` to uncap) |
+| `THINKING_GOVERNOR` | `0` | `0` (uncapped default), `1` (Fixed `8192` Pareto: `B=8192, R=4096, LG=1, TTC=1`), or `auto` (Smart `8K` elastic: `effort=auto 8K/16K/24K`, `AUTO_THINK_LANDING=1`, `ANSWER_TEMP=0.0`); explicit overrides win |
+| `REASONING_EFFORT` | unset (`auto` if `THINKING_GOVERNOR=auto`) | optional `auto`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | `THINKING_BUDGET` / `THINKING_RESERVE` | unset (`8192`/`4096` if governor) | optional reasoning token cap / visible-reply reserve |
-| `LOOP_GUARD` / `TOOL_THINK_CLOSE` | `0` (`1` if governor) | optional `1`: enable `--loop-guard` / `--tool-think-close` |
+| `LOOP_GUARD` / `TOOL_THINK_CLOSE` | `0` (`1` if governor) | optional `1`: enable `--loop-guard` (verbatim + content + multi-turn repeat guard) / `--tool-think-close` |
 | `MAX_TOKENS` | `32768` | default completion token cap |
 | `TEMPERATURE` | `1.0` | default sampling temperature |
 | `TOP_P` | `0.95` | default top-p |
@@ -210,8 +193,8 @@ BUILD_LOCAL=1 ./start.sh   # force local multi-stage build
 - **Publishing, SBOM & CVE gating (`scripts/publish-container.sh`):** Builds and verifies the 3-layer Chainguard image, generates SPDX + CycloneDX SBOMs (`syft v1.57.2`), enforces a zero High/Critical CVE gate (`grype v0.122.1 --fail-on high`), pushes Xet-compatible uncompressed OCI layers to `cr.hf.co/devopsfortunato/qwen4-35b-a3b-spark-tensorfold`, optionally signs and attests with keyless Cosign, and uploads SBOMs + digest to the GitHub Release:
 
 ```bash
-DRY_RUN=1 ./scripts/publish-container.sh --tag v1.3.0
-./scripts/publish-container.sh --tag v1.3.0
+DRY_RUN=1 ./scripts/publish-container.sh --tag v1.5.0
+./scripts/publish-container.sh --tag v1.5.0
 ```
 
 - **Deterministic CycloneDX 1.6 Recipe + AI-BOM (`tools/generate_aibom.py`):** Stdlib-only generator covering all pinned Hugging Face model shards (target FP8, BF16 n-gram PLE overlay, DFlash2), TensorFold + all `patches/*.patch` SHA-256 digests, build/runtime base images, `libcublasLt.so.13`, and `HF_CONTAINER_REPO`. Generated and attested automatically in `.github/workflows/release.yml`:

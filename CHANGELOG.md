@@ -8,6 +8,46 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-10
+
+### Added & Changed
+
+- **`Qwen/Qwen4-35B-A3B-FP8` `1207` Embedded MTP Default (`DRAFTER=mtp`, `96ea0a8503ca`):**
+  - Updated `MODEL_REV` to `96ea0a8503cae69ab63ba4710bce595e50d2998e` and updated pinned SHA-256 digests in `TARGET_SHA256_MANIFEST` for the updated MTP shards (`model-00031..00033-of-00033.safetensors`).
+  - Made **`DRAFTER=mtp`** the new default: uses the checkpoint's embedded `1207` 2B MTP head (`TF_FLASHNEXT_DRAFTS=4`, `TF_FLASHNEXT_DRAFTS_GREEDY=4`, omits `--drafter`) and skips downloading/mounting the separate `790 MB` RadixArk DFlash2 checkpoint unless `DRAFTER=dflash2` is explicitly selected.
+  - Delivers the single largest decode speedup of the recipe (**100% bit-exact**): Prose **`73.4 / 139.1 / 253.3 tok/s`** (`+19.1% / +23.9% / +27.0%` vs `v1.3.0`), Code **`62.0 / 118.2 / 216.3 tok/s`**, `tool_4s` **`323.1 tok/s`** (**`2.09×`**), `json_4s` **`309.8 tok/s`** (`+27.8%`), `64K` decode **`82.24 tok/s`** (`+51.2%`), `128K` **`71.48 tok/s`** (`+38.1%`), `256K` **`62.41 tok/s`** (`+20.1%`), and `512K` **`58.40 tok/s`** (`+17.7%`).
+  - Kept **`DRAFTER=dflash2`** as a first-class opt-in fallback.
+- **Default Serving Geometry (`512K × 4 + 36 GiB` Cache) & New `1m-3x` Preset (`scripts/config.sh`, `start.sh`):**
+  - Updated `PRESET=default` (and alias `512k`) to **`CONTEXT=524288`, `PARALLEL=4`, `PROMPT_CACHE_GIB=36`** (`~7.71 GiB/stream` FP8 KV with `1207` MTP → fits comfortably with `TENSORFOLD_MEMORY_RESERVE_GIB=8` on every DGX Spark, `VISION=1` compatible, `22+` warm GDN checkpoints).
+  - Added **`PRESET=1m-3x`** (`CONTEXT=1048576`, `PARALLEL=3`, `PROMPT_CACHE_GIB=12`, full `1M` window + `1207` MTP safe with `RESERVE=8`) alongside **`PRESET=1m-2x`** (`CONTEXT=1048576`, `PARALLEL=2`, `PROMPT_CACHE_GIB=36`).
+  - Updated `kv_gib()` and `mem_need_gib()` in `scripts/config.sh` to accurately account for `1207` MTP's extra attention layer (`15,136 B/pos + 342.7 MiB` fixed → `7.71 GiB` at `512K`, `15.10 GiB` at `1M` in FP8).
+- **Engine Patches `0018`–`0022` (`EXPECTED_PATCHES=22`, `0` SASS Spills, `0`-CVE Chainguard Runtime):**
+  - **`patches/0018-soft-think-landing-content-loop-guard-answer-max.patch`:** Two-stage soft thinking landing (`60%`/`85%` gentle wrap-up cues inside `<think>`), post-`</think>` content loop guard, and per-request `answer_max` validation/enforcement (`100%` no-op in uncapped default).
+  - **`patches/0019-multi-turn-tool-repeat-guard.patch`:** Qwen4 multi-turn tool repeat guard (`repeat_guard.zig`, gated by `--loop-guard`) detecting `>=3×` verbatim `(tool_call, tool_result)` loops.
+  - **`patches/0020-auto-think-landing-answer-temp-adaptive-effort.patch`:** KV-prefix-safe elastic `--reasoning-effort auto` (`8192,16384,24576`), `TF_QWEN4_AUTO_THINK_LANDING`, and two-phase post-`</think>` `TF_QWEN4_ANSWER_TEMP=0.0` (`100%` no-op in pure default).
+  - **`patches/0021-hybrid-suffix-lookup-dflash2-mtp.patch`:** Opt-in `<0.05 ms` CPU tail n-gram suffix-lookup speculation (`SUFFIX_SPEC=1` / `TF_QWEN4_SUFFIX_SPEC=1`, recommended for `DRAFTER=dflash2` on code edits; `0` by default on `1207` MTP).
+  - **`patches/0022-upstream-qsa-cluster-snapfork-uma-settle.patch`:** Upstream TensorFold cherry-picks (`#7220` `snap_fork` **`50.5×` faster warm mid-message prefix fork** `6.06 s → 0.12 s / 99.9%`, `#7299` clean GB10 UMA boot memory settle, and `#7249` `fn_qsa_select_cl` tightened to `cl=8` for `m <= 5`).
+- **Smart `8K` Elastic Governor (`THINKING_GOVERNOR=auto`) & `SUFFIX_SPEC` (`scripts/config.sh`, `start.sh`):**
+  - Extended `THINKING_GOVERNOR` to accept **`0 | 1 | auto`** (default `0` = pure uncapped parity; `1` = fixed `8192` Pareto; `auto` = Smart `8K` elastic with `REASONING_EFFORT=auto`, `THINKING_RESERVE=4096`, `LOOP_GUARD=1`, `TOOL_THINK_CLOSE=1`, `TF_QWEN4_AUTO_THINK_LANDING=1`, `TF_QWEN4_ANSWER_TEMP=0.0`, and `TF_QWEN4_ADAPTIVE_TIERS=8192,16384,24576`; explicit overrides always win).
+  - Extended `REASONING_EFFORT` validation to accept `auto`, added opt-in `SUFFIX_SPEC=0|1`, and forwarded `TF_QWEN4_*`, `TF_THINK_*`, and `TF_REPEAT_GUARD*` variables into the container in `start.sh`.
+- **Complete Optimization Log & Supply-Chain Metadata (`docs/OPTIMIZATION_LOG.md`, `tools/generate_aibom.py`, `CREDITS.md`):**
+  - Added [`docs/OPTIMIZATION_LOG.md`](docs/OPTIMIZATION_LOG.md) recording the full `v1.0.0 → v1.5.0` trajectory, every kept optimization (`S1`–`S17`), every empirically rejected/deferred dead end (`F1`–`F13`), and future SASS/engine backlog items.
+  - Updated `tools/generate_aibom.py` for `96ea0a8503ca` (`1207` MTP default, `DRAFTER=dflash2` optional fallback, `22` sequential patches) and credited `Qwen` `1207` MTP, `ashhart/TensorFold` `#7220`/`#7249`/`#7299`, and `lotar/inkling-2-mini-rtx` in `CREDITS.md`.
+
+### Verification (DGX Spark, `787 MB` Chainguard `0`-CVE, `patches/0001`–`0022`, `1207` MTP `DRAFTS=4`)
+
+- **Throughput & Long Context (`1207` MTP + `0022`):**
+  - `tools/bench_streams.py` (`1 / 2 / 4` streams): Prose **`73.4 / 139.1 / 253.3 tok/s`** (`+19.1% / +23.9% / +27.0%` vs `v1.3.0`), Code **`62.0 / 118.2 / 216.3 tok/s`**.
+  - Constrained GPU XGrammar (`tool_bench.py`): 4-stream `json_schema` **`309.8 tok/s`** (`+27.8%`), 4-stream `tool_choice="required"` **`323.1 tok/s`** (**`2.09×`** vs `v1.3.0`).
+  - Long-context decode (`1207` MTP + `0022`): `64K` **`82.24 tok/s`** (`+51.2%`), `128K` **`71.48 tok/s`** (`+38.1%`), `256K` **`62.41 tok/s`** (`+20.1%`), `512K` **`58.40 tok/s`** (`+17.7%`).
+  - Warm mid-message prefix fork (`#7220` `snap_fork`): **`0.12 s / 99.9%`** vs `6.06 s / 0.0%` (**`50.5×` faster**).
+  - `1M` Needle Recall (`tools/needle.py`, `60%` depth, `3/3 PASS`): `900K` **`295.8 s`** (peak `55.4 GiB`).
+- **4-Suite Quality Comparison (`14.61M` Chronos `v0.3.0` corpus):**
+  - **Pure Default (`THINKING_GOVERNOR=0`):** `tool-eval-bench 3.0.0` Hard **`91/100`** (`363 s`, `-25%` wall), `sixcat-eval v0.9.0` **`75.83%`** (`+24.1%` speed, exact 6/6 category parity), `chronos-bench v0.3.0` **`77/100`** (`42.7 tok/s` decode, `+50.9%`), `local-coding-eval` Core 6 `30/34`.
+  - **Smart `8K` (`THINKING_GOVERNOR=auto`):** `tool-eval-bench 3.0.0` Hard **`91/100`** (`384 s`), `sixcat-eval v0.9.0` **`77.50%`** (`+1.67 pp`), `chronos-bench v0.3.0` **`87/100`** (`+10 pts`, `1` trunc, `43.0 tok/s`), `local-coding-eval` Core 6 **`35/38` (`92.1%`, `1,277 s`, `-30%`)**, all 4 suites in **`96.1 min`** (`-27.9%`).
+- **Exactness, Supply Chain & Live Smoke Gates:**
+  - `tools/exact.py --prompts 2` (**100% bit-identical**), `coder_audit.py` (**`3/3` tools PASS + `99.3%` prefix cache HEALTHY**), `DRY_RUN=1` preset/governor/fallback matrix PASS, live `THINKING_GOVERNOR=auto` + live `v1.5.0` default boot & smoke `'OK'` PASS, and `syft v1.57.2` + `grype v0.122.1 --fail-on high` **`0` CVEs** (`0C/0H/0M/0L`).
+
 ## [1.4.0] - 2026-12-08
 
 ### Added
@@ -149,7 +189,8 @@ and [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   - Prefix cache reuse: **`99.3%–99.5%`** warm hit rate (`0.22–0.23 s` warm prefill), **`0.0%`** bust control.
   - DFlash2 & concurrent batch parity: **`100%` bit-exact**.
 
-[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/devopsfortunato/Qwen4-35B-A3B-FP8-DGX-Spark-TensorFold/compare/v1.1.0...v1.2.0
